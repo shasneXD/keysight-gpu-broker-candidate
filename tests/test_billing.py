@@ -1,10 +1,13 @@
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from broker.billing import cost_report
 from broker.core import Broker
-from broker.provider import FakeProvider
+from broker.provider import NODE_TYPES, FakeProvider
+from broker.store import StateStore
 
 
 class BillingTests(unittest.TestCase):
@@ -99,6 +102,20 @@ class BillingTests(unittest.TestCase):
         team_cost = sum(team["cost"] for team in report["teams"].values())
         self.assertAlmostEqual(report["shared_overhead_cost"], report["provider_cost"] - team_cost)
 
+    def test_empty_node_idle_charged_to_last_occupants_by_gpu_count(self):
+        broker = self.open_broker()
+        self.submit(broker, "two", team="vision", gpus=2)
+        self.submit(broker, "one", team="speech")
+        broker.advance_to(310)
+
+        report = cost_report(broker, start=305, end=310, idle_to_last_occupants=True)
+        idle = 4.50 * 5 / 3_600
+        self.assertAlmostEqual(report["provider_cost"], idle)
+        self.assertAlmostEqual(report["teams"]["vision"]["cost"], idle * 2 / 3)
+        self.assertAlmostEqual(report["teams"]["speech"]["cost"], idle / 3)
+        self.assertEqual(report["teams"]["vision"]["gpu_hours"], 0)
+        self.assertEqual(report["shared_overhead_cost"], 0)
+
     def test_overhead_separates_unused_active_capacity_and_empty_node_idle(self):
         broker = self.open_broker()
         self.submit(broker, "half-full", gpus=2)
@@ -146,6 +163,39 @@ class BillingTests(unittest.TestCase):
         self.assertAlmostEqual(failed["shared_overhead_cost"], failed["provider_cost"])
         self.assertEqual(failed["breakdown"]["minimum"], 0)
         self.assertEqual(failed["teams"], {})
+
+    def test_catalogue_change_prices_new_launches_without_repricing_old_nodes(self):
+        broker = self.open_broker()
+        self.submit(broker, "legacy", gpus=2)
+        broker.advance_to(315)
+        self.submit(broker, "pinned", gpus=2)
+        broker.advance_to(630)
+        old_windows = [(0, 315), (315, 630)]
+        original_reports = [
+            cost_report(broker, start=start, end=end) for start, end in old_windows
+        ]
+        self.assertEqual([report["provider_cost"] for report in original_reports], [0.75, 0.75])
+
+        # Re-create the first node's snapshot in the format preceding price pins.
+        legacy_id = broker.list_nodes()[0].id
+        with StateStore(self.database).update() as state:
+            for field in ("gpus", "hourly_rate_cents", "minimum_bill_seconds"):
+                del state["nodes"][legacy_id][field]
+
+        new_type = replace(NODE_TYPES["gpu-m"], hourly_rate_cents=900)
+        with patch.dict(NODE_TYPES, {"gpu-m": new_type}):
+            reopened = Broker(self.database)
+            self.assertEqual(
+                [cost_report(reopened, start=start, end=end) for start, end in old_windows],
+                original_reports,
+            )
+            self.submit(reopened, "new-price", gpus=2)
+            reopened.advance_to(945)
+
+        new_report = cost_report(Broker(self.database), start=630, end=945)
+        self.assertAlmostEqual(new_report["provider_cost"], 1.5)
+        self.assertAlmostEqual(new_report["teams"]["vision"]["cost"], 0.075)
+        self.assertAlmostEqual(new_report["shared_overhead_cost"], 1.425)
 
     def test_invalid_windows_are_rejected(self):
         broker = self.open_broker()

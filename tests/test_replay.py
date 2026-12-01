@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from broker.provider import FakeProvider
-from broker.replay import read_trace, replay_policy
+from broker.replay import compare_packing, read_trace, replay_policy
 
 
 TRACE = """submitted_at,team,gpus,estimated_minutes,actual_minutes,priority,outcome
@@ -53,6 +53,67 @@ class ReplayTests(unittest.TestCase):
         self.assertAlmostEqual(costs["teams"]["alpha"]["gpu_hours"], 13 / 60, places=5)
         self.assertAlmostEqual(costs["teams"]["beta"]["gpu_hours"], 0.4, places=5)
         self.assertAlmostEqual(costs["provider_cost"], (4.5 * 2 + 8.5) / 6, places=2)
+
+    def test_packing_matrix_reports_each_policy_and_strict_guardrail(self):
+        trace = self.load_trace()
+        observed = set()
+
+        def replay(
+            rows, *, idle_seconds, provider, isolate_teams,
+            queue_sizing, reserved_backfill, include_upgrade_metrics,
+        ):
+            self.assertEqual(rows, trace.rows)
+            self.assertEqual(idle_seconds, 300)
+            self.assertTrue(include_upgrade_metrics)
+            observed.add((provider.seed, isolate_teams, queue_sizing, reserved_backfill))
+            high_p95 = (599, 600, 601)[provider.seed]
+            if not queue_sizing and not reserved_backfill and isolate_teams:
+                high_p95 = None
+            elif queue_sizing and reserved_backfill:
+                high_p95 = 599
+            return {
+                "cost": {"provider_cost": 12 + provider.seed},
+                "teams": {"alpha": {"wait_seconds": {"p95": 450}}, "beta": {"wait_seconds": {"p95": 600}}},
+                "upgrade_metrics": {
+                    "high_priority_p95_seconds": high_p95,
+                    "starts_within_10_minutes": 4,
+                    "gpu_utilization": 0.5,
+                },
+            }
+
+        with patch("broker.replay.replay_policy", side_effect=replay) as replay_mock:
+            report = compare_packing(trace)
+        self.assertEqual(replay_mock.call_count, 24)
+        self.assertEqual(observed, {
+            (seed, isolation, sizing, backfill)
+            for seed in (0, 1, 2)
+            for isolation in (False, True)
+            for sizing in (False, True)
+            for backfill in (False, True)
+        })
+        self.assertEqual(report["accepted_rows"], 5)
+        self.assertEqual(report["high_priority_guardrail"], {
+            "metric": "high_priority_p95_seconds", "comparison": "<", "threshold_seconds": 600,
+        })
+
+        runs = {(run["isolation"], run["policy"], run["seed"]): run for run in report["runs"]}
+        summaries = {(row["isolation"], row["policy"]): row for row in report["guardrail_summary"]}
+        self.assertEqual((len(runs), len(summaries)), (24, 8))
+        equal_threshold = runs["shared", "sizing_only", 1]
+        self.assertEqual(equal_threshold["team_p95_seconds"], {"alpha": 450, "beta": 600})
+        self.assertEqual(equal_threshold["provider_cost"], 13)
+        self.assertEqual(equal_threshold["gpu_utilization"], 0.5)
+        self.assertEqual(equal_threshold["starts_within_10_minutes"], 4)
+        self.assertEqual(equal_threshold["high_priority_p95_seconds"], 600)
+        self.assertIs(equal_threshold["high_priority_guardrail_pass"], False)
+        self.assertIs(runs["shared", "sizing_only", 0]["high_priority_guardrail_pass"], True)
+        self.assertIsNone(runs["isolated", "default", 0]["high_priority_guardrail_pass"])
+        self.assertEqual(summaries["shared", "sizing_only"]["seeds_failed"], [1, 2])
+        self.assertIs(summaries["shared", "sizing_only"]["passed_all_seeds"], False)
+        self.assertEqual(summaries["shared", "combined"]["seeds_passed"], [0, 1, 2])
+        self.assertIs(summaries["shared", "combined"]["passed_all_seeds"], True)
+        self.assertEqual(summaries["isolated", "default"]["seeds_not_evaluated"], [0, 1, 2])
+        self.assertIsNone(summaries["isolated", "default"]["passed_all_seeds"])
 
     def test_replay_detects_a_provider_that_never_accepts_launches(self):
         trace = self.load_trace()

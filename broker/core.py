@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .packing import choose_launch_capacity
 from .provider import NODE_TYPES, CapacityUnavailable, FakeProvider
+from .reservations import NodeForecast, SlotReservation, choose_reservation, may_backfill
 from .store import StateStore
 
 
@@ -45,6 +47,11 @@ class Job:
     ended_at: int | None = None
 
 
+NODE_MINIMUM_BILL_SECONDS = 10 * 60
+# Snapshots from before launch-time pricing used this fixed tariff.
+_LEGACY_NODE_BILLING = {"gpu-s": (1, 100), "gpu-m": (4, 450), "gpu-l": (8, 850)}
+
+
 @dataclass(slots=True)
 class Node:
     id: str
@@ -52,9 +59,19 @@ class Node:
     launched_at: int
     event_at: int
     will_fail: bool
+    gpus: int
+    hourly_rate_cents: int
+    minimum_bill_seconds: int
     status: str = "booting"
     idle_since: int | None = None
     ended_at: int | None = None
+
+    @classmethod
+    def from_record(cls, record: dict) -> "Node":
+        if "hourly_rate_cents" in record:
+            return cls(**record)
+        gpus, hourly_rate_cents = _LEGACY_NODE_BILLING[record["node_type"]]
+        return cls(gpus=gpus, hourly_rate_cents=hourly_rate_cents, minimum_bill_seconds=600, **record)
 
 
 @dataclass(slots=True)
@@ -62,6 +79,12 @@ class _State:
     now: int
     idle_seconds: int
     provider: dict
+    scheduling_policy: str = "existing"
+    isolate_teams: bool = False
+    aging_seconds: int | None = None
+    queue_sizing: bool = False
+    reserved_backfill: bool = False
+    node_teams: dict[str, str] = field(default_factory=dict)
     launch_attempts: int = 0
     retry_at: int | None = None
     jobs: dict[str, Job] = field(default_factory=dict)
@@ -73,10 +96,16 @@ class _State:
             now=record["now"],
             idle_seconds=record["idle_seconds"],
             provider=record["provider"],
+            scheduling_policy=record.get("scheduling_policy", "existing"),
+            isolate_teams=record.get("isolate_teams", False),
+            aging_seconds=record.get("aging_seconds"),
+            queue_sizing=record.get("queue_sizing", False),
+            reserved_backfill=record.get("reserved_backfill", False),
+            node_teams=record.get("node_teams", {}),
             launch_attempts=record["launch_attempts"],
             retry_at=record["retry_at"],
             jobs={key: Job(**job) for key, job in record["jobs"].items()},
-            nodes={key: Node(**node) for key, node in record["nodes"].items()},
+            nodes={key: Node.from_record(node) for key, node in record["nodes"].items()},
         )
 
 
@@ -95,12 +124,34 @@ class Broker:
         provider: FakeProvider | None = None,
         idle_seconds: int | None = None,
         start_at: int | None = None,
+        isolate_teams: bool | None = None,
+        aging_seconds: int | None = None,
+        queue_sizing: bool | None = None,
+        reserved_backfill: bool | None = None,
+        scheduling_policy: str | None = None,
     ):
         initial_time = 0 if start_at is None else start_at
         idle = DEFAULT_IDLE_SECONDS if idle_seconds is None else idle_seconds
         _nonnegative_seconds(initial_time, "start_at")
         _nonnegative_seconds(idle, "idle_seconds")
-        initial = _State(initial_time, idle, asdict(provider or FakeProvider()))
+        flags = {
+            "isolate_teams": isolate_teams,
+            "queue_sizing": queue_sizing,
+            "reserved_backfill": reserved_backfill,
+        }
+        for name, flag in flags.items():
+            if flag is not None and type(flag) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if aging_seconds is not None and (type(aging_seconds) is not int or aging_seconds <= 0):
+            raise ValueError("aging_seconds must be a positive integer")
+        if scheduling_policy is not None and scheduling_policy not in ("existing", "balanced", "latency-first"):
+            raise ValueError("scheduling_policy must be existing, balanced, or latency-first")
+        initial = _State(
+            initial_time, idle, asdict(provider or FakeProvider()),
+            aging_seconds=aging_seconds,
+            scheduling_policy=scheduling_policy or "existing",
+            **{name: bool(flag) for name, flag in flags.items()},
+        )
         self._store = StateStore(db_path, asdict(initial))
 
         state = self._read()
@@ -109,6 +160,13 @@ class Broker:
             raise ValueError("Provider configuration differs from the stored configuration")
         if idle_seconds is not None and idle_seconds != state.idle_seconds:
             raise ValueError("Idle timeout differs from the stored configuration")
+        for name, flag in flags.items():
+            if flag is not None and flag != getattr(state, name):
+                raise ValueError(f"{name} differs from the stored configuration")
+        if aging_seconds is not None and aging_seconds != state.aging_seconds:
+            raise ValueError("Queue aging interval differs from the stored configuration")
+        if scheduling_policy is not None and scheduling_policy != state.scheduling_policy:
+            raise ValueError("Scheduling policy differs from the stored configuration")
 
     def _read(self) -> _State:
         return _State.from_record(self._store.read())
@@ -127,6 +185,10 @@ class Broker:
     @property
     def idle_seconds(self) -> int:
         return self._read().idle_seconds
+
+    @property
+    def scheduling_policy(self) -> str:
+        return self._read().scheduling_policy
 
     def submit(
         self,
@@ -206,7 +268,7 @@ class Broker:
 
     def list_queue(self) -> list[Job]:
         state = self._read()
-        return self._ordered_queue(state.jobs.values(), _running_gpus_by_team(state))
+        return self._ordered_queue(state, state.jobs.values(), _running_gpus_by_team(state))
 
     def cancel(self, job_id: str) -> Job:
         with self._update() as state:
@@ -289,20 +351,64 @@ class Broker:
             state.nodes[job.node_id].idle_since = state.now
 
     @staticmethod
-    def _ordered_queue(jobs: Iterable[Job], running_gpus: Counter[str]) -> list[Job]:
-        return sorted(
-            (job for job in jobs if job.status == "queued"),
-            key=lambda job: (
-                PRIORITY[job.priority],
-                running_gpus[job.team],
-                job.estimated_seconds,
-                job.submitted_at,
-                job.id,
-            ),
+    def _ordered_queue(
+        state: _State, jobs: Iterable[Job], running_gpus: Counter[str]
+    ) -> list[Job]:
+        queued = [job for job in jobs if job.status == "queued"]
+        if state.scheduling_policy == "latency-first":
+            return sorted(queued, key=lambda job: (PRIORITY[job.priority], job.submitted_at, job.id))
+        if state.scheduling_policy == "balanced":
+            occupied = Counter()
+            for job in state.jobs.values():
+                if job.started_at is not None:
+                    end = state.now if job.ended_at is None else job.ended_at
+                    occupied[job.team] += job.gpus * (end - job.started_at)
+            return sorted(
+                queued,
+                key=lambda job: (
+                    7_200 * PRIORITY[job.priority] - (state.now - job.submitted_at),
+                    occupied[job.team], job.submitted_at, job.id,
+                ),
+            )
+
+        def ordering(job: Job) -> tuple[int, int, int, int, int, str]:
+            priority = _effective_priority(state, job)
+            if priority < PRIORITY[job.priority]:
+                return (priority, 0, job.submitted_at, 0, 0, job.id)
+            return (
+                priority, 1, running_gpus[job.team],
+                job.estimated_seconds, job.submitted_at, job.id,
+            )
+
+        return sorted(queued, key=ordering)
+
+    @staticmethod
+    def _reservation_for(state: _State, ready: dict[str, int], job: Job) -> SlotReservation | None:
+        eligible = {
+            node_id: gpus
+            for node_id, gpus in ready.items()
+            if state.nodes[node_id].gpus >= job.gpus
+            and (not state.isolate_teams or state.node_teams.get(node_id) == job.team)
+        }
+        if not eligible:
+            return None
+        releases: dict[str, list[tuple[int, int]]] = {node_id: [] for node_id in eligible}
+        for running in state.jobs.values():
+            if running.status == "running" and running.node_id in eligible:
+                # The scheduler forecasts from the estimate, never the simulation's due time.
+                releases[running.node_id].append(
+                    (running.started_at + running.estimated_seconds, running.gpus)
+                )
+        return choose_reservation(
+            state.now,
+            job.gpus,
+            (NodeForecast(node_id, free, tuple(releases[node_id])) for node_id, free in eligible.items()),
         )
 
     def _schedule(self, state: _State) -> None:
         """Pack ready nodes and reserve booting capacity before launching more."""
+        latency_first = state.scheduling_policy == "latency-first"
+        reserve_backfill = state.reserved_backfill and not latency_first
         ready: dict[str, int] = {}
         booting: dict[str, int] = {}
         live_count = 0
@@ -310,38 +416,144 @@ class Broker:
             if node.status in LIVE_NODES:
                 live_count += 1
             if node.status == "ready":
-                ready[node.id] = NODE_TYPES[node.node_type].gpus
+                ready[node.id] = node.gpus
             elif node.status == "booting":
                 # The scheduler cannot see the provider's future failure.
-                booting[node.id] = NODE_TYPES[node.node_type].gpus
+                booting[node.id] = node.gpus
         for job in state.jobs.values():
             if job.status == "running":
-                ready[job.node_id] -= job.gpus
+                if latency_first:
+                    ready.pop(job.node_id, None)
+                else:
+                    ready[job.node_id] -= job.gpus
+
+        def eligible_for_team(node_id: str, team: str) -> bool:
+            return not state.isolate_teams or state.node_teams.get(node_id) == team
+
+        def fit(free: dict[str, int], job: Job, protected: SlotReservation | None = None) -> str | None:
+            if state.isolate_teams or protected is not None:
+                free = {
+                    node_id: gpus for node_id, gpus in free.items()
+                    if eligible_for_team(node_id, job.team)
+                    and may_backfill(protected, node_id=node_id, now=state.now, estimated_seconds=job.estimated_seconds)
+                }
+            return _best_fit(free, job.gpus)
 
         running_gpus = _running_gpus_by_team(state)
-        pending = deque(self._ordered_queue(state.jobs.values(), running_gpus))
+        pending = deque(self._ordered_queue(state, state.jobs.values(), running_gpus))
+        reserved: tuple[Job, SlotReservation] | None = None
+        wide_gpus = max(JOB_GPU_COUNTS)
+        if reserve_backfill and (live_count == MAX_NODES or state.retry_at is not None):
+            forecast_booting = booting.copy()
+            wide_jobs = sorted(
+                (job for job in pending if job.gpus == wide_gpus),
+                key=lambda job: (_effective_priority(state, job), job.submitted_at, job.id),
+            )
+            for wide in wide_jobs:
+                if fit(ready, wide) is None:
+                    boot_node = fit(forecast_booting, wide)
+                    if boot_node is not None:
+                        forecast_booting[boot_node] -= wide.gpus
+                        continue
+                forecast = self._reservation_for(state, ready, wide)
+                if forecast is not None:
+                    reserved = wide, forecast
+                    break
+
+        def protected_for(job: Job) -> SlotReservation | None:
+            if reserved is None:
+                return None
+            owner, forecast = reserved
+            if (
+                _effective_priority(state, job) >= _effective_priority(state, owner)
+                and (job.submitted_at, job.id) > (owner.submitted_at, owner.id)
+            ):
+                return forecast
+            return None
+
+        may_start = True
         while pending:
             job = pending.popleft()
-            node_id = _best_fit(ready, job.gpus)
+            protected = protected_for(job)
+            node_id = fit(ready, job, protected)
             if node_id is not None:
+                if latency_first and not may_start:
+                    ready.pop(node_id)
+                    continue
                 job.status = "running"
                 job.node_id = node_id
                 job.started_at = state.now
                 job.due_at = state.now + (job.actual_seconds or job.estimated_seconds)
                 state.nodes[node_id].idle_since = None
-                ready[node_id] -= job.gpus
+                if latency_first:
+                    ready.pop(node_id)
+                else:
+                    ready[node_id] -= job.gpus
                 running_gpus[job.team] += job.gpus
-                pending = deque(self._ordered_queue(pending, running_gpus))
+                if reserved is not None and reserved[0] is job:
+                    reserved = None
+                pending = deque(self._ordered_queue(state, pending, running_gpus))
                 continue
 
-            node_id = _best_fit(booting, job.gpus)
+            if latency_first:
+                may_start = False
+            node_id = fit(booting, job)
             if node_id is not None:
-                booting[node_id] -= job.gpus
-            elif live_count < MAX_NODES and state.retry_at is None:
-                node = self._launch(state, job.gpus)
+                if latency_first:
+                    booting.pop(node_id)
+                else:
+                    booting[node_id] -= job.gpus
+                if reserved is not None and reserved[0] is job:
+                    reserved = None
+                continue
+
+            victim = None
+            if state.retry_at is None and live_count == MAX_NODES and state.isolate_teams:
+                victim = min(
+                    (state.nodes[node_id] for node_id in ready
+                     if state.nodes[node_id].idle_since is not None
+                     and state.node_teams.get(node_id) != job.team
+                     and (protected is None or node_id != protected.node_id)),
+                    key=lambda node: (node.idle_since, node.id),
+                    default=None,
+                )
+            if state.retry_at is None and (live_count < MAX_NODES or victim is not None):
+                request_gpus = job.gpus
+                if state.queue_sizing and not latency_first:
+                    request_gpus = choose_launch_capacity(
+                        job.gpus,
+                        (queued.gpus for queued in pending if not state.isolate_teams or queued.team == job.team),
+                        (
+                            free for node_id, free in (ready | booting).items()
+                            if eligible_for_team(node_id, job.team)
+                            and (protected is None or node_id != protected.node_id)
+                        ),
+                        capacities=(kind.gpus for kind in NODE_TYPES.values()),
+                        live_count=live_count,
+                        max_nodes=MAX_NODES,
+                    )
+                node = self._launch(state, request_gpus)
                 if node is not None:
-                    live_count += 1
-                    booting[node.id] = NODE_TYPES[node.node_type].gpus - job.gpus
+                    if victim is None:
+                        live_count += 1
+                    else:
+                        # The simulator closes and opens an accepted swap at the same instant.
+                        self._provider.terminate_node(victim.id)
+                        victim.status = "terminated"
+                        victim.ended_at = state.now
+                        ready.pop(victim.id)
+                    if state.isolate_teams:
+                        state.node_teams[node.id] = job.team
+                    if not latency_first:
+                        booting[node.id] = node.gpus - job.gpus
+                    if reserved is not None and reserved[0] is job:
+                        reserved = None
+                    continue
+
+            if reserve_backfill and reserved is None and job.gpus == wide_gpus:
+                forecast = self._reservation_for(state, ready, job)
+                if forecast is not None:
+                    reserved = job, forecast
 
     def _launch(self, state: _State, gpus: int) -> Node | None:
         node_type = min(
@@ -355,9 +567,25 @@ class Broker:
             state.retry_at = state.now + RETRY_SECONDS
             return None
         node_id = f"n{len(state.nodes) + 1:06d}"
-        node = Node(node_id, node_type.name, state.now, launch.event_at, launch.will_fail)
+        node = Node(
+            id=node_id,
+            node_type=node_type.name,
+            launched_at=state.now,
+            event_at=launch.event_at,
+            will_fail=launch.will_fail,
+            gpus=node_type.gpus,
+            hourly_rate_cents=node_type.hourly_rate_cents,
+            minimum_bill_seconds=NODE_MINIMUM_BILL_SECONDS,
+        )
         state.nodes[node_id] = node
         return node
+
+
+def _effective_priority(state: _State, job: Job) -> int:
+    priority = PRIORITY[job.priority]
+    if state.aging_seconds is None:
+        return priority
+    return max(0, priority - (state.now - job.submitted_at) // state.aging_seconds)
 
 
 def _running_gpus_by_team(state: _State) -> Counter[str]:

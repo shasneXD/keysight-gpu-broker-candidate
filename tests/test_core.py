@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from broker.billing import cost_report
 from broker.core import Broker, IdempotencyConflict
 from broker.provider import FakeProvider
 
@@ -266,6 +267,250 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual(Counter(job.team for job in running), {"a": 3, "b": 1})
         self.assertEqual({job.started_at for job in running}, {540})
         self.assertEqual([job.id for job in broker.list_queue()], [team_a[-1].id])
+
+    def test_queue_sizing_packs_an_unserved_mix_into_one_new_slot(self):
+        broker = self.open_broker(queue_sizing=True, capacity_windows=((241, 400),))
+        for index in range(8):
+            self.submit(broker, f"incumbent-{index}", gpus=1, duration=2_000)
+        broker.advance_to(241)
+
+        queued = [
+            self.submit(broker, "needs-four", gpus=4, duration=100),
+            self.submit(broker, "needs-two-a", gpus=2, duration=200),
+            self.submit(broker, "needs-two-b", gpus=2, duration=300),
+        ]
+        self.assertTrue(all(job.status == "queued" for job in queued))
+        broker.advance_to(421)
+        self.assertEqual(len(broker.list_nodes()), 9)
+        (booting,) = [node for node in broker.list_nodes() if node.status == "booting"]
+        self.assertEqual((booting.node_type, booting.gpus), ("gpu-l", 8))
+
+        reopened = Broker(self.database)
+        reopened.advance_to(661)
+        placed = [reopened.get(job.id) for job in queued]
+        self.assertEqual({job.node_id for job in placed}, {booting.id})
+        self.assertEqual({job.started_at for job in placed}, {661})
+
+    def test_reserved_backfill_accepts_short_estimate_and_protects_wide_job(self):
+        broker = self.open_broker(reserved_backfill=True)
+        primer = self.submit(broker, "primer", gpus=8, duration=60)
+        for index in range(9):
+            self.submit(broker, f"incumbent-{index}", gpus=8, duration=3_000)
+        broker.advance_to(300)
+        blocker = self.submit(broker, "running-four", gpus=4, duration=120)
+        self.assertEqual(blocker.node_id, broker.get(primer.id).node_id)
+
+        broker.advance_to(301)
+        wide = self.submit(broker, "older-wide", gpus=8, duration=600)
+        self.assertEqual(wide.status, "queued")
+        broker.advance_to(302)
+        short = self.submit(broker, "short-backfill", gpus=2, duration=30)
+        uncertain = self.submit(broker, "long-estimate", gpus=2, duration=300, actual_seconds=10)
+        self.assertEqual((short.status, short.node_id), ("running", blocker.node_id))
+        self.assertEqual(uncertain.status, "queued")
+
+        reopened = Broker(self.database)
+        reopened.advance_to(420)
+        self.assertEqual(reopened.get(short.id).ended_at, 332)
+        started = reopened.get(wide.id)
+        self.assertEqual((started.status, started.node_id, started.started_at), ("running", blocker.node_id, 420))
+        self.assertEqual(reopened.get(uncertain.id).status, "queued")
+
+    def test_one_booting_wide_node_cannot_cover_two_queued_wide_jobs(self):
+        broker = self.open_broker(reserved_backfill=True)
+        ready_soon = self.submit(broker, "primer", team="primer", gpus=8, duration=60)
+        for index in range(8):
+            self.submit(broker, f"holder-{index}", team="holders", gpus=8, duration=3_000)
+        broker.advance_to(300)
+        self.submit(broker, "half", team="half", gpus=4, duration=60)
+
+        broker.advance_to(301)
+        first = self.submit(broker, "first-wide", team="first", gpus=8, duration=600)
+        broker.advance_to(302)
+        second = self.submit(broker, "second-wide", team="second", gpus=8, duration=600)
+        broker.advance_to(303)
+        younger = self.submit(broker, "younger", team="younger", gpus=1, duration=300)
+
+        (booting,) = [node for node in broker.list_nodes() if node.status == "booting"]
+        self.assertEqual((booting.gpus, booting.event_at), (8, 541))
+        self.assertEqual(younger.status, "queued")
+        self.assertEqual(len(broker.list_nodes()), 10)
+
+        reopened = Broker(self.database)
+        reopened.advance_to(360)
+        placed = reopened.get(first.id)
+        self.assertEqual(placed.started_at, 360)
+        self.assertEqual(placed.node_id, reopened.get(ready_soon.id).node_id)
+        reopened.advance_to(541)
+        self.assertEqual(reopened.get(second.id).started_at, 541)
+        self.assertEqual(reopened.get(younger.id).status, "queued")
+
+    def test_reserved_wide_slot_blocks_a_younger_foreign_idle_eviction(self):
+        broker = self.open_broker(isolate_teams=True, reserved_backfill=True)
+        incumbent = self.submit(broker, "incumbent", team="wide", gpus=8, duration=60)
+        for index in range(9):
+            self.submit(broker, f"holder-{index}", team="holders", gpus=8, duration=3_000)
+        broker.advance_to(241)
+        older = self.submit(broker, "older-wide", team="wide", gpus=8, duration=600)
+        broker.advance_to(242)
+        younger = self.submit(broker, "younger-small", team="foreign", gpus=1, duration=30)
+
+        self.assertEqual([job.id for job in broker.list_queue()], [younger.id, older.id])
+        self.assertEqual(len(broker.list_nodes()), 10)
+        incumbent_node = broker.get(incumbent.id).node_id
+        broker.advance_to(300)
+
+        dispatched = broker.get(older.id)
+        self.assertEqual((dispatched.status, dispatched.node_id, dispatched.started_at),
+                         ("running", incumbent_node, 300))
+        self.assertEqual(broker.get(younger.id).status, "queued")
+        self.assertEqual(len(broker.list_nodes()), 10)
+
+    def test_one_job_restart_mid_run_preserves_events_and_bill(self):
+        provider = FakeProvider(
+            boot_delay_seconds=240,
+            capacity_outage_probability=0,
+            boot_failure_probability=0,
+        )
+        reference = Broker(self.database, provider=provider, idle_seconds=59)
+        restart_path = self.database.with_name("mid-run-restart.sqlite3")
+        interrupted = Broker(restart_path, provider=provider, idle_seconds=59)
+        uninterrupted_job = self.submit(reference, "one-job", gpus=2, duration=60)
+        submitted = self.submit(interrupted, "one-job", gpus=2, duration=60)
+        self.assertEqual(submitted.id, uninterrupted_job.id)
+
+        interrupted.advance_to(270)
+        running = interrupted.get(submitted.id)
+        (node,) = interrupted.list_nodes()
+        self.assertEqual((running.status, running.started_at, running.due_at), ("running", 240, 300))
+        self.assertEqual(running.node_id, node.id)
+        before_restart = interrupted.snapshot()
+        del interrupted
+
+        resumed = Broker(restart_path)
+        self.assertEqual(resumed.snapshot(), before_restart)
+        retry = self.submit(resumed, "one-job", gpus=2, duration=60)
+        self.assertEqual(retry.id, submitted.id)
+        self.assertEqual(resumed.snapshot(), before_restart)
+
+        reference.advance_to(360)
+        resumed.advance_to(360)
+        self.assertEqual(resumed.snapshot(), reference.snapshot())
+        (finished,) = resumed.list_jobs()
+        (terminated,) = resumed.list_nodes()
+        self.assertEqual((finished.id, finished.status, finished.ended_at), (submitted.id, "succeeded", 300))
+        self.assertEqual(finished.node_id, terminated.id)
+        self.assertEqual((terminated.id, terminated.node_type, terminated.ended_at), (node.id, "gpu-m", 360))
+
+        bill = cost_report(resumed, start=0, end=360)
+        self.assertEqual(bill, cost_report(reference, start=0, end=360))
+        self.assertAlmostEqual(bill["provider_cost"], 0.75)
+        self.assertAlmostEqual(bill["teams"]["vision"]["gpu_hours"], 2 * 60 / 3600)
+        self.assertAlmostEqual(bill["teams"]["vision"]["cost"], 0.0375)
+        self.assertAlmostEqual(bill["shared_overhead_cost"], 0.7125)
+        for start, end in ((0, 300), (300, 360)):
+            with self.subTest(start=start, end=end):
+                self.assertAlmostEqual(cost_report(resumed, start=start, end=end)["provider_cost"], 0.375)
+
+    def test_isolation_packs_only_for_the_owner_and_swaps_idle_capacity_at_cap(self):
+        broker = self.open_broker(
+            isolate_teams=True, idle_seconds=900, capacity_windows=((241, 301),)
+        )
+        first = self.submit(broker, "a-1", team="a", gpus=2)
+        second = self.submit(broker, "a-2", team="a", gpus=2)
+        foreign = self.submit(broker, "b-1", team="b", gpus=2)
+        for index in range(8):
+            self.submit(broker, f"holder-{index}", team="holder", gpus=8)
+        broker.advance_to(240)
+
+        first_node = broker.get(first.id).node_id
+        foreign_node = broker.get(foreign.id).node_id
+        self.assertEqual(broker.get(second.id).node_id, first_node)
+        self.assertNotEqual(foreign_node, first_node)
+        self.assertEqual(len(broker.list_nodes()), 10)
+
+        broker.advance_to(241)
+        broker.complete(foreign.id)
+        incoming = self.submit(broker, "c-1", team="c", gpus=1)
+        broker.advance_to(300)
+        broker = Broker(self.database)
+        self.assertEqual(broker.get(incoming.id).status, "queued")
+        self.assertEqual(
+            {node.id: node.status for node in broker.list_nodes()}[foreign_node], "ready"
+        )
+
+        broker.advance_to(301)
+        nodes = {node.id: node for node in broker.list_nodes()}
+        self.assertEqual((nodes[foreign_node].status, nodes[foreign_node].ended_at), ("terminated", 301))
+        self.assertEqual(sum(node.status in {"booting", "ready"} for node in nodes.values()), 10)
+        broker.advance_to(541)
+        placed = broker.get(incoming.id)
+        self.assertEqual(placed.started_at, 541)
+        self.assertNotIn(placed.node_id, {first_node, foreign_node})
+        self.assertEqual(broker.get(first.id).status, "running")
+
+    def test_aging_promotes_an_old_low_job_during_sustained_high_traffic(self):
+        broker = self.open_broker(aging_seconds=30)
+        incumbents = [
+            self.submit(broker, f"holder-{index}", team="holder", gpus=8)
+            for index in range(10)
+        ]
+        broker.advance_to(240)
+        slow_high = self.submit(
+            broker, "slow-high", team="high", gpus=8, duration=120, priority="high"
+        )
+        old_low = self.submit(broker, "low", team="low", gpus=8, duration=90, priority="low")
+        broker.advance_to(250)
+        high = [
+            self.submit(broker, f"high-{index}", team="high", gpus=8, duration=15, priority="high")
+            for index in range(6)
+        ]
+        broker.complete(incumbents[0].id)
+        broker.advance_to(299)
+        self.assertEqual([broker.get(job.id).started_at for job in high[:4]], [250, 265, 280, 295])
+        self.assertEqual(broker.get(old_low.id).status, "queued")
+        self.assertEqual(broker.list_queue()[0].id, high[4].id)
+
+        broker = Broker(self.database)
+        broker.advance_to(300)
+        self.assertEqual(broker.list_queue()[0].id, old_low.id)
+        broker.advance_to(310)
+        self.assertEqual(broker.get(old_low.id).started_at, 310)
+        self.assertEqual(broker.get(high[4].id).status, "queued")
+        self.assertEqual(broker.get(slow_high.id).status, "queued")
+        self.assertEqual(broker.get(incumbents[1].id).status, "running")
+
+    def test_clock_partitions_and_restarts_preserve_workload_and_bill(self):
+        provider = FakeProvider(
+            boot_delay_seconds=240,
+            capacity_windows=((0, 121),),
+            fail_launches=(4,),
+            capacity_outage_probability=0,
+            boot_failure_probability=0,
+        )
+        reference = Broker(self.database, provider=provider, idle_seconds=20)
+        restarted_path = self.database.with_name("restarted.sqlite3")
+        restarted = Broker(restarted_path, provider=provider, idle_seconds=20)
+        for broker in (reference, restarted):
+            self.submit(broker, "vision-priority", priority="high", duration=240)
+            self.submit(broker, "nlp-batch", team="nlp", gpus=2, duration=310)
+            self.submit(broker, "vision-wide", gpus=8, duration=90, priority="low")
+            self.submit(broker, "speech-small", team="speech", gpus=1, duration=170)
+
+        finish = 2_600
+        reference.advance_to(finish)
+        for checkpoint in (59, 121, 179, 419, 540, 1_080, 1_320, finish):
+            restarted.advance_to(checkpoint)
+            restarted = Broker(restarted_path)
+
+        self.assertEqual(reference.snapshot(), restarted.snapshot())
+        self.assertTrue(all(job.status == "succeeded" for job in restarted.list_jobs()))
+        failed = [node for node in restarted.list_nodes() if node.status == "failed"]
+        self.assertEqual([(node.launched_at, node.ended_at) for node in failed], [(180, 1_080)])
+        self.assertEqual(
+            cost_report(reference, start=0, end=finish),
+            cost_report(restarted, start=0, end=finish),
+        )
 
 
 if __name__ == "__main__":

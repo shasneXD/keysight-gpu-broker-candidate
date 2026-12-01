@@ -60,12 +60,27 @@ class BrokerHandler(BaseHTTPRequestHandler):
             if url.path == "/queue":
                 return {"jobs": [asdict(job) for job in broker.list_queue()]}
             if url.path == "/nodes":
-                return {"nodes": [asdict(node) for node in broker.list_nodes()]}
+                return {
+                    "nodes": [
+                        {
+                            "id": node.id,
+                            "node_type": node.node_type,
+                            "status": node.status,
+                            "launched_at": node.launched_at,
+                            "idle_since": node.idle_since,
+                            "ended_at": node.ended_at,
+                        }
+                        for node in broker.list_nodes()
+                    ]
+                }
             if url.path == "/cost":
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
                 if params.keys() != {"start", "end"} or any(len(values) != 1 for values in params.values()):
                     raise ValueError("Supply one start and one end query parameter")
-                return cost_report(broker, start=int(params["start"][0]), end=int(params["end"][0]))
+                return cost_report(
+                    broker, start=int(params["start"][0]), end=int(params["end"][0]),
+                    idle_to_last_occupants=broker.scheduling_policy != "existing",
+                )
             if url.path == "/clock":
                 return {"now": broker.now}
         elif self.command == "POST":
@@ -132,6 +147,11 @@ def main() -> None:
     parser.add_argument("--db", default="broker.sqlite3", help="Path to the SQLite state file")
     parser.add_argument("--idle-seconds", type=int, help="Idle timeout for a new state file")
     parser.add_argument("--start-at", type=int, help="Simulated start second for a new state file")
+    parser.add_argument("--isolate-teams", action="store_true", default=None, help="Use team-owned nodes in a new state file")
+    parser.add_argument("--aging-seconds", type=int, help="Seconds per queue-priority promotion in a new state file")
+    parser.add_argument("--queue-sizing", action="store_true", default=None, help="Size new nodes for queued work near the cap")
+    parser.add_argument("--reserved-backfill", action="store_true", default=None, help="Protect a blocked 8-GPU job while backfilling short jobs")
+    parser.add_argument("--scheduling-policy", choices=("existing", "balanced", "latency-first"), help="Queue and placement rules for a new state file")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Failure log JSONL to index")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -139,7 +159,16 @@ def main() -> None:
 
     try:
         failure_index = FailureIndex.from_jsonl(args.corpus, mode="normalized")
-        broker = Broker(args.db, idle_seconds=args.idle_seconds, start_at=args.start_at)
+        broker = Broker(
+            args.db,
+            idle_seconds=args.idle_seconds,
+            start_at=args.start_at,
+            isolate_teams=args.isolate_teams,
+            aging_seconds=args.aging_seconds,
+            queue_sizing=args.queue_sizing,
+            reserved_backfill=args.reserved_backfill,
+            scheduling_policy=args.scheduling_policy,
+        )
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     with BrokerHTTPServer((args.host, args.port), broker, failure_index) as server:
