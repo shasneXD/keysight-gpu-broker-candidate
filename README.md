@@ -38,7 +38,7 @@ The example uses a fresh database. Use the returned job ID when sharing or reusi
 | `POST /clock/advance` | Advances to absolute simulated second `to` from the JSON body and returns the clock. |
 | `POST /retrieve` | Accepts a raw failure log or a question as JSON `query` and optional integer `k` (1–20, default 5). Returns ranked historical failures with `id`, `team`, `log`, `resolution`, and `score`. |
 
-Success responses use HTTP 200. Invalid requests return 400, unknown jobs or routes return 404, and an idempotency conflict or invalid job transition returns 409.
+Success responses use HTTP 200. Invalid fields return 400, unknown jobs or routes return 404, and an idempotency conflict or invalid job transition returns 409. JSON requests without a length, over 1 MiB, or with another media type return 411, 413, or 415 respectively.
 
 ## Scheduling and persistence
 
@@ -95,3 +95,19 @@ The supplied queries were development data with labels read by the evaluator. Ea
 |---|---:|---:|---:|
 | Word TF-IDF baseline | 0.8148 | 0.7889 | 2 / 6 |
 | Normalized lexical index | 1.0000 | 0.9778 | 6 / 6 |
+
+### First independent probe run
+
+```sh
+python3 -B -m broker.probes
+```
+
+The initial configuration was frozen at `d3ef362` before a separate AI agent authored the 14 queries using the corpus. The agent had access to the corpus and received no ranking outputs or supplied query labels.
+
+| Probe kind | Observed result for the initial freeze |
+|---|---|
+| Natural paraphrase | 0 of 5 with a relevant hit. Precision@3 and @5 both 0.0000. |
+| Ambiguous | All 4 queries abstained. |
+| Irrelevant | 3 of 5 correctly empty. A library-card question and a question about routine log lines returned failures. |
+
+The long paraphrases exposed a vocabulary gap, and the routine-line question exposed a weakness when a user quotes log lines inside prose. These results motivated a second development pass. They are retained as evidence for this first configuration.
