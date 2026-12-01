@@ -162,6 +162,23 @@ python3 -B -m broker.probes --check-ambiguity --probes data/ambiguity_retrieval_
 
 The first ambiguity check returned both relevant groups for **2 of 4** mixed-signal queries. It returned one relevant group alongside an unrelated alternative in one case and offered no alternatives in the fourth. The three underspecified questions, four paraphrases, and five irrelevant questions produced no ambiguity flags. Three of the four paraphrases had a relevant ranked result, with macro precision **0.7500** at @3 and @5. The five irrelevant questions returned empty.
 
+### Final check of ambiguity alternatives
+
+The follow-up froze the standalone evidence rule at `28d40ae` before a different agent wrote 16 fresh corpus-only probes.
+
+```sh
+python3 -B -m broker.probes --check-ambiguity --probes data/final_ambiguity_probes.jsonl
+```
+
+| Probe kind | Observed result |
+|---|---|
+| Mixed-signal ambiguity | Both plausible groups appeared in the alternatives for 2 of 4. The other two returned no alternatives. |
+| Underspecified ambiguity | Both plausible groups appeared in the alternatives for 2 of 3. One query returned no alternatives. |
+| Single-cause paraphrase | No ambiguity flags in 4 cases. The ranked results found a relevant hit in 3 of 4, with macro precision 0.7500 at both cutoffs. |
+| Irrelevant | All 5 returned empty without an ambiguity flag. |
+
+On the same seven fresh ambiguous queries, the top-five ranking covered both plausible groups in **2 of 7**. The full response, including alternatives, covered both in **4 of 7**. Each flagged pair represented the two labeled groups. A recheck of the earlier set after the refinement found both groups in three of four mixed-signal queries and omitted the earlier misleading alternative. That recheck is separate from the fresh probe results.
+
 ## Scope and next steps
 
 The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would add queue aging and check its effect on vision's tail wait and on high-priority service. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
