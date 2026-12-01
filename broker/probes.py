@@ -93,7 +93,7 @@ def evaluate_probes(index: FailureIndex, probes: list[dict]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, default=DATA_DIRECTORY / "01b_failure_logs.jsonl")
-    parser.add_argument("--probes", type=Path, default=DATA_DIRECTORY / "independent_retrieval_probes.jsonl")
+    parser.add_argument("--probes", type=Path, default=DATA_DIRECTORY / "final_retrieval_probes.jsonl")
     arguments = parser.parse_args()
     try:
         index = FailureIndex.from_jsonl(arguments.corpus, mode="normalized")

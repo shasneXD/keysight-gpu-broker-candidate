@@ -132,6 +132,22 @@ The revised configuration was frozen at `c46eda5` before a different agent autho
 
 The second freeze reduced incidental matches on its independent set. Its results still showed a gap on conversational descriptions of the right failure.
 
+### Final independent probe run
+
+```sh
+python3 -B -m broker.probes --probes data/final_retrieval_probes.jsonl
+```
+
+The final ranker was frozen at `eeb3680` before a third separate agent wrote these 16 queries. Its author worked from the corpus and had no earlier queries or ranking outputs. The first two rounds informed the decision to move from narrower patterns to cue groups. Each result below belongs to its own set and freeze.
+
+| Probe kind | Observed result for the final freeze |
+|---|---|
+| Natural paraphrase | 7 of 7 with a relevant hit. Macro precision@3 was 0.9524 and @5 was 0.9714. |
+| Ambiguous | 3 of 4 abstained. The fourth returned one of its two plausible cause groups. |
+| Irrelevant | All 5 queries correctly returned no hits. |
+
+One paraphrase ranked a distractor in its top three. Ambiguous results can favor one plausible explanation, so diagnosis still depends on the details available to the operator. The measurements cover the supplied labels and locally authored probes.
+
 ## Scope and next steps
 
 The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would add queue aging and check its effect on vision's tail wait and on high-priority service. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
