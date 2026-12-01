@@ -95,7 +95,7 @@ Longer queries need a shared concept or at least two meaningful shared words. A 
 
 An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. Results must exceed 35% of the strongest direct match. This can surface different error messages with the same recorded fix and can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
 
-The API checks distinct diagnostic signals for ambiguity before any shared-remedy score transfer. Both representatives need a direct score of at least 0.40, and the second must score at least 80% of the first. An exact, substantive log with two recorded remedies supplies equal evidence for both. Each alternative shows a historical log and its remedy. The normal ranked list keeps its original order and requested limit.
+The API checks distinct diagnostic signals for ambiguity before any shared-remedy score transfer. A representative's signal must appear in its log or recorded remedy on its own. Both representatives need a direct score of at least 0.40, and the second must score at least 80% of the first. An exact, substantive log with two recorded remedies supplies equal evidence for both. Each alternative shows a historical log and its remedy. The normal ranked list keeps its original order and requested limit.
 
 The supplied queries were development data with labels read by the evaluator. Each precision denominator stays fixed at `k`, including when fewer results come back. Macro precision averages the 18 answerable queries. The six no-match queries are counted separately.
 
@@ -154,7 +154,7 @@ One paraphrase ranked a distractor in its top three. Ambiguous results can favor
 
 ### First check of ambiguity alternatives
 
-After freezing the optional API alternatives at `75ee982`, a separate agent authored 16 new probes using only the corpus. The flat rankings on the supplied and earlier final sets matched their previous reports.
+After freezing the optional API alternatives at `75ee982`, a separate agent authored 16 new probes using only the corpus. Run the command below from commit `830631a` to reproduce this round. The flat rankings on the supplied and earlier final sets matched their previous reports.
 
 ```sh
 python3 -B -m broker.probes --check-ambiguity --probes data/ambiguity_retrieval_probes.jsonl

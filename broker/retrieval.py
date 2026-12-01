@@ -248,6 +248,7 @@ _HIGH_CONFIDENCE_TAGS = frozenset(_CONCEPT_PREFIX + concept for concept in _DIAG
 _AMBIGUITY_CLAUSE = re.compile(
     r"[\n;!?]+|(?<=[a-z0-9])\.\s+|\b(?:and|or|but|versus|vs\.?|alternatively|plus|also|then|while)\b"
 )
+_OPTIONAL_ARTICLE = re.compile(r"\b(of|on|in|at|to|for|from|with|across|between)\s+(?:the|an?)\s+")
 _RULED_OUT = re.compile(r"\b(?:not|no sign of|ruled out|without)\s+(?:(?:the|an?)\s+)?$")
 _AMBIGUITY_MIN_SCORE = 0.40
 _AMBIGUITY_MIN_RATIO = 0.80
@@ -373,16 +374,17 @@ def _cosine(query: dict[str, float], document: dict[str, float]) -> float:
 
 
 def _ambiguity_tags(clause: str) -> set[str]:
+    alias_text = _OPTIONAL_ARTICLE.sub(r"\1 ", clause)
     aliases = [
         (term, match)
         for term, pattern in _ALIASES if term in _DIAGNOSTIC_CONCEPTS
-        for match in pattern.finditer(clause)
+        for match in pattern.finditer(alias_text)
     ]
     if aliases:
         return {
             _CONCEPT_PREFIX + term
             for term, match in aliases
-            if not _RULED_OUT.search(clause[max(0, match.start() - 24):match.start()])
+            if not _RULED_OUT.search(alias_text[max(0, match.start() - 24):match.start()])
         }
     inferred = _cue_concepts(clause)
     # An inferred reading can indicate an independent interpretation when
@@ -416,6 +418,20 @@ class FailureIndex:
         self._resolution_groups = tuple(
             failure.resolution.strip().casefold() if failure.resolution else None
             for failure in self._failures
+        )
+        # A diagnostic cue can come from either field. The ambiguity path
+        # does not infer a new cause by joining two independent fields.
+        self._ambiguity_support = (
+            tuple(
+                frozenset(
+                    tag
+                    for field in (failure.log, failure.resolution or "")
+                    for tag in _tokens(field, normalized=True)
+                    if tag in _HIGH_CONFIDENCE_TAGS
+                )
+                for failure in self._failures
+            )
+            if self._normalized else ()
         )
 
     @classmethod
@@ -507,8 +523,9 @@ class FailureIndex:
             counts = Counter(word for word in _WORD.findall(clause) if word not in _GENERIC_WORDS)
             counts.update(tags)
             query_vector = _vector(counts, self._idf, unknown_idf=0.25)
-            for index, (document, group) in enumerate(zip(self._vectors, self._resolution_groups)):
-                shared_tags = tags.intersection(document)
+            records = zip(self._vectors, self._resolution_groups, self._ambiguity_support)
+            for index, (document, group, supported_tags) in enumerate(records):
+                shared_tags = tags.intersection(document, supported_tags)
                 if not group or not shared_tags:
                     continue
                 shared_score = _cosine(query_vector, document)

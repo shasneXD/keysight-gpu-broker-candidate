@@ -177,6 +177,28 @@ class RetrievalTests(unittest.TestCase):
         for hit in alternatives:
             self.assertEqual(set(hit), {"id", "team", "log", "resolution", "score"})
 
+    def test_retrieve_ignores_diagnostic_cues_split_between_record_fields(self):
+        index = self.index(
+            ("memory", "CUDA OOM during a forward pass.", "Reduce batch size and retry."),
+            ("crossed", "Scratch volume status checked.", "The window was packed."),
+        )
+        query = "Was it OOM or scratch disk full?"
+        self.assertEqual(index.retrieve(query), {"results": index.search(query)})
+
+    def test_retrieve_matches_optional_articles_without_reinstating_negated_aliases(self):
+        index = self.index(
+            ("memory", "CUDA ran out of memory.", "Reduce batch size."),
+            ("disk", "Scratch disk full.", "Free temporary space."),
+        )
+        query = "Could it be OOM or out of the storage space?"
+        response = index.retrieve(query)
+        self.assertEqual(
+            {hit["id"] for hit in response["ambiguity"]["alternatives"]},
+            {"memory", "disk"},
+        )
+        negated = "Look into OOM; not out of the storage space."
+        self.assertEqual(index.retrieve(negated), {"results": index.search(negated)})
+
     def test_retrieve_leaves_narrow_and_unrelated_responses_unchanged(self):
         index = self.index(
             ("memory", "CUDA ran out of memory.", "Reduce batch size."),
