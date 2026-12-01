@@ -60,7 +60,19 @@ class BrokerHandler(BaseHTTPRequestHandler):
             if url.path == "/queue":
                 return {"jobs": [asdict(job) for job in broker.list_queue()]}
             if url.path == "/nodes":
-                return {"nodes": [asdict(node) for node in broker.list_nodes()]}
+                return {
+                    "nodes": [
+                        {
+                            "id": node.id,
+                            "node_type": node.node_type,
+                            "status": node.status,
+                            "launched_at": node.launched_at,
+                            "idle_since": node.idle_since,
+                            "ended_at": node.ended_at,
+                        }
+                        for node in broker.list_nodes()
+                    ]
+                }
             if url.path == "/cost":
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
                 if params.keys() != {"start", "end"} or any(len(values) != 1 for values in params.values()):

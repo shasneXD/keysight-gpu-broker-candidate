@@ -21,6 +21,7 @@ class BrokerHTTPTests(unittest.TestCase):
             idle_seconds=0,
             provider=FakeProvider(
                 boot_delay_seconds=240,
+                fail_launches=(2,),
                 capacity_outage_probability=0,
                 boot_failure_probability=0,
             ),
@@ -98,6 +99,28 @@ class BrokerHTTPTests(unittest.TestCase):
         self.assertAlmostEqual(cost["teams"]["vision"]["cost"], 0.0375)
         self.assertAlmostEqual(cost["shared_overhead_breakdown"]["idle"], 0.00125)
         self.assertAlmostEqual(cost["shared_overhead_breakdown"]["unused_active_capacity"], 0.0375)
+
+    def test_nodes_only_report_boot_failure_after_the_provider_event(self):
+        job = {"team": "vision", "gpus": 1, "estimated_seconds": 60}
+        for key in ("ready-boot", "failed-boot"):
+            self.assertEqual(self.request("POST", "/jobs", {**job, "client_key": key})[0], 200)
+
+        self.assertEqual(self.request("POST", "/clock/advance", {"to": 899})[0], 200)
+        status, response = self.request("GET", "/nodes")
+        self.assertEqual(status, 200)
+        (booting,) = [node for node in response["nodes"] if node["status"] == "booting"]
+        self.assertNotIn("will_fail", booting)
+        self.assertNotIn("event_at", booting)
+        self.assertEqual(booting["node_type"], "gpu-s")
+        self.assertEqual(booting["launched_at"], 0)
+        self.assertIsNone(booting["idle_since"])
+        self.assertIsNone(booting["ended_at"])
+
+        self.assertEqual(self.request("POST", "/clock/advance", {"to": 900})[0], 200)
+        status, response = self.request("GET", "/nodes")
+        self.assertEqual(status, 200)
+        failed = next(node for node in response["nodes"] if node["id"] == booting["id"])
+        self.assertEqual(failed, {**booting, "status": "failed", "ended_at": 900})
 
     def test_cancel_complete_and_errors(self):
         template = {"team": "nlp", "gpus": 1, "estimated_seconds": 100, "client_key": "cancel"}
