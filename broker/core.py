@@ -1,0 +1,362 @@
+"""Jobs, GPU placement, and deterministic advancement of simulated time."""
+
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .provider import NODE_TYPES, CapacityUnavailable, FakeProvider
+from .store import StateStore
+
+
+JOB_GPU_COUNTS = {1, 2, 4, 8}
+PRIORITY = {"high": 0, "normal": 1, "low": 2}
+TERMINAL_JOBS = {"succeeded", "failed", "cancelled"}
+LIVE_NODES = {"booting", "ready"}
+MAX_NODES = 10
+RETRY_SECONDS = 60
+DEFAULT_IDLE_SECONDS = 5 * 60
+
+
+class IdempotencyConflict(ValueError):
+    """The client key already identifies a different submission."""
+
+
+class JobStateConflict(ValueError):
+    """The job cannot transition from its current state."""
+
+
+@dataclass(slots=True)
+class Job:
+    id: str
+    client_key: str
+    team: str
+    gpus: int
+    estimated_seconds: int
+    priority: str
+    submitted_at: int
+    actual_seconds: int | None = None
+    simulated_outcome: str = "succeeded"
+    status: str = "queued"
+    node_id: str | None = None
+    started_at: int | None = None
+    due_at: int | None = None
+    ended_at: int | None = None
+
+
+@dataclass(slots=True)
+class Node:
+    id: str
+    node_type: str
+    launched_at: int
+    event_at: int
+    will_fail: bool
+    status: str = "booting"
+    idle_since: int | None = None
+    ended_at: int | None = None
+
+
+@dataclass(slots=True)
+class _State:
+    now: int
+    idle_seconds: int
+    provider: dict
+    launch_attempts: int = 0
+    retry_at: int | None = None
+    jobs: dict[str, Job] = field(default_factory=dict)
+    nodes: dict[str, Node] = field(default_factory=dict)
+
+    @classmethod
+    def from_record(cls, record: dict) -> "_State":
+        return cls(
+            now=record["now"],
+            idle_seconds=record["idle_seconds"],
+            provider=record["provider"],
+            launch_attempts=record["launch_attempts"],
+            retry_at=record["retry_at"],
+            jobs={key: Job(**job) for key, job in record["jobs"].items()},
+            nodes={key: Node(**node) for key, node in record["nodes"].items()},
+        )
+
+
+def _nonnegative_seconds(value: int, name: str) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+class Broker:
+    """Serialize each mutation and persist every simulated event in its state."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        provider: FakeProvider | None = None,
+        idle_seconds: int | None = None,
+        start_at: int | None = None,
+    ):
+        initial_time = 0 if start_at is None else start_at
+        idle = DEFAULT_IDLE_SECONDS if idle_seconds is None else idle_seconds
+        _nonnegative_seconds(initial_time, "start_at")
+        _nonnegative_seconds(idle, "idle_seconds")
+        initial = _State(initial_time, idle, asdict(provider or FakeProvider()))
+        self._store = StateStore(db_path, asdict(initial))
+
+        state = self._read()
+        self._provider = FakeProvider(**state.provider)
+        if provider is not None and provider != self._provider:
+            raise ValueError("Provider configuration differs from the stored configuration")
+        if idle_seconds is not None and idle_seconds != state.idle_seconds:
+            raise ValueError("Idle timeout differs from the stored configuration")
+
+    def _read(self) -> _State:
+        return _State.from_record(self._store.read())
+
+    @contextmanager
+    def _update(self) -> Iterator[_State]:
+        with self._store.update() as record:
+            state = _State.from_record(record)
+            yield state
+            record.update(asdict(state))
+
+    @property
+    def now(self) -> int:
+        return self._read().now
+
+    @property
+    def idle_seconds(self) -> int:
+        return self._read().idle_seconds
+
+    def submit(
+        self,
+        *,
+        team: str,
+        gpus: int,
+        estimated_seconds: int,
+        client_key: str,
+        priority: str = "normal",
+        actual_seconds: int | None = None,
+        simulated_outcome: str = "succeeded",
+    ) -> Job:
+        """Submit a job. Actual duration and outcome are replay inputs."""
+        if not isinstance(team, str) or not team.strip():
+            raise ValueError("team must be a nonempty string")
+        if not isinstance(client_key, str) or not client_key.strip():
+            raise ValueError("client_key must be a nonempty string")
+        if type(gpus) is not int or gpus not in JOB_GPU_COUNTS:
+            raise ValueError("gpus must be one of 1, 2, 4, 8")
+        _nonnegative_seconds(estimated_seconds, "estimated_seconds")
+        if actual_seconds is not None:
+            _nonnegative_seconds(actual_seconds, "actual_seconds")
+        if estimated_seconds == 0 or actual_seconds == 0:
+            raise ValueError("job durations must be positive")
+        if not isinstance(priority, str) or priority not in PRIORITY:
+            raise ValueError("priority must be low, normal, or high")
+        if not isinstance(simulated_outcome, str) or simulated_outcome not in TERMINAL_JOBS:
+            raise ValueError("simulated_outcome must be succeeded, failed, or cancelled")
+
+        with self._update() as state:
+            job = Job(
+                id=f"j{len(state.jobs) + 1:06d}",
+                client_key=client_key,
+                team=team,
+                gpus=gpus,
+                estimated_seconds=estimated_seconds,
+                priority=priority,
+                submitted_at=state.now,
+                actual_seconds=actual_seconds,
+                simulated_outcome=simulated_outcome,
+            )
+            existing = next((item for item in state.jobs.values() if item.client_key == client_key), None)
+            if existing:
+                requested = (team, gpus, estimated_seconds, priority, actual_seconds, simulated_outcome)
+                original = (
+                    existing.team,
+                    existing.gpus,
+                    existing.estimated_seconds,
+                    existing.priority,
+                    existing.actual_seconds,
+                    existing.simulated_outcome,
+                )
+                if requested != original:
+                    raise IdempotencyConflict("Client key already used with different job parameters")
+                return existing
+            state.jobs[job.id] = job
+            self._schedule(state)
+            return job
+
+    def get(self, job_id: str) -> Job:
+        return self._read().jobs[job_id]
+
+    def list_jobs(self) -> list[Job]:
+        return list(self._read().jobs.values())
+
+    def list_nodes(self) -> list[Node]:
+        return list(self._read().nodes.values())
+
+    def list_queue(self) -> list[Job]:
+        state = self._read()
+        return self._ordered_queue(state, _running_gpus_by_team(state))
+
+    def cancel(self, job_id: str) -> Job:
+        with self._update() as state:
+            job = state.jobs[job_id]
+            if job.status == "cancelled":
+                return job
+            if job.status in TERMINAL_JOBS:
+                raise JobStateConflict(f"Cannot cancel a {job.status} job")
+            self._finish(state, job, "cancelled")
+            self._schedule(state)
+            return job
+
+    def complete(self, job_id: str, *, outcome: str = "succeeded") -> Job:
+        if outcome not in ("succeeded", "failed"):
+            raise ValueError("Completion outcome must be succeeded or failed")
+        with self._update() as state:
+            job = state.jobs[job_id]
+            if job.status == outcome:
+                return job
+            if job.status != "running":
+                raise JobStateConflict(f"Cannot complete a {job.status} job")
+            self._finish(state, job, outcome)
+            self._schedule(state)
+            return job
+
+    def advance_to(self, target_seconds: int) -> None:
+        """Jump to each event in order, then set the clock to the target."""
+        _nonnegative_seconds(target_seconds, "target_seconds")
+        with self._update() as state:
+            if target_seconds < state.now:
+                raise ValueError("Cannot move the simulated clock backward")
+            while (event_at := self._next_event(state)) is not None and event_at <= target_seconds:
+                state.now = event_at
+                self._process_events(state)
+            state.now = target_seconds
+
+    def _next_event(self, state: _State) -> int | None:
+        events = [job.due_at for job in state.jobs.values() if job.status == "running"]
+        for node in state.nodes.values():
+            if node.status == "booting":
+                events.append(node.event_at)
+            elif node.status == "ready" and node.idle_since is not None:
+                events.append(node.idle_since + state.idle_seconds + 1)
+        events.append(state.retry_at)
+        return min((event for event in events if event is not None), default=None)
+
+    def _process_events(self, state: _State) -> None:
+        for job in state.jobs.values():
+            if job.status == "running" and job.due_at == state.now:
+                self._finish(state, job, job.simulated_outcome)
+        for node in state.nodes.values():
+            if node.status == "booting" and node.event_at == state.now:
+                if node.will_fail:
+                    node.status = "failed"
+                    node.ended_at = state.now
+                else:
+                    node.status = "ready"
+                    node.idle_since = state.now
+            elif (
+                node.status == "ready"
+                and node.idle_since is not None
+                and state.now - node.idle_since > state.idle_seconds
+            ):
+                self._provider.terminate_node(node.id)
+                node.status = "terminated"
+                node.ended_at = state.now
+        if state.retry_at == state.now:
+            state.retry_at = None
+        self._schedule(state)
+
+    @staticmethod
+    def _finish(state: _State, job: Job, outcome: str) -> None:
+        job.status = outcome
+        job.ended_at = state.now
+        job.due_at = None
+        if job.node_id is not None and not any(
+            other.status == "running" and other.node_id == job.node_id
+            for other in state.jobs.values()
+        ):
+            state.nodes[job.node_id].idle_since = state.now
+
+    @staticmethod
+    def _ordered_queue(state: _State, running_gpus: Counter[str]) -> list[Job]:
+        return sorted(
+            (job for job in state.jobs.values() if job.status == "queued"),
+            key=lambda job: (
+                PRIORITY[job.priority],
+                running_gpus[job.team],
+                job.estimated_seconds,
+                job.submitted_at,
+                job.id,
+            ),
+        )
+
+    def _schedule(self, state: _State) -> None:
+        """Pack ready nodes and reserve booting capacity before launching more."""
+        ready: dict[str, int] = {}
+        booting: dict[str, int] = {}
+        live_count = 0
+        for node in state.nodes.values():
+            if node.status in LIVE_NODES:
+                live_count += 1
+            if node.status == "ready":
+                ready[node.id] = NODE_TYPES[node.node_type].gpus
+            elif node.status == "booting":
+                # The scheduler cannot see the provider's future failure.
+                booting[node.id] = NODE_TYPES[node.node_type].gpus
+        for job in state.jobs.values():
+            if job.status == "running":
+                ready[job.node_id] -= job.gpus
+
+        for job in self._ordered_queue(state, _running_gpus_by_team(state)):
+            node_id = _best_fit(ready, job.gpus)
+            if node_id is not None:
+                job.status = "running"
+                job.node_id = node_id
+                job.started_at = state.now
+                job.due_at = state.now + (job.actual_seconds or job.estimated_seconds)
+                state.nodes[node_id].idle_since = None
+                ready[node_id] -= job.gpus
+                continue
+
+            node_id = _best_fit(booting, job.gpus)
+            if node_id is not None:
+                booting[node_id] -= job.gpus
+            elif live_count < MAX_NODES and state.retry_at is None:
+                node = self._launch(state, job.gpus)
+                if node is not None:
+                    live_count += 1
+                    booting[node.id] = NODE_TYPES[node.node_type].gpus - job.gpus
+
+    def _launch(self, state: _State, gpus: int) -> Node | None:
+        node_type = min(
+            (kind for kind in NODE_TYPES.values() if kind.gpus >= gpus),
+            key=lambda kind: kind.gpus,
+        )
+        state.launch_attempts += 1
+        try:
+            launch = self._provider.launch_node(node_type.name, now=state.now, attempt=state.launch_attempts)
+        except CapacityUnavailable:
+            state.retry_at = state.now + RETRY_SECONDS
+            return None
+        node_id = f"n{len(state.nodes) + 1:06d}"
+        node = Node(node_id, node_type.name, state.now, launch.event_at, launch.will_fail)
+        state.nodes[node_id] = node
+        return node
+
+
+def _running_gpus_by_team(state: _State) -> Counter[str]:
+    running_gpus = Counter()
+    for job in state.jobs.values():
+        if job.status == "running":
+            running_gpus[job.team] += job.gpus
+    return running_gpus
+
+
+def _best_fit(free_by_node: dict[str, int], gpus: int) -> str | None:
+    return min(
+        (node_id for node_id, free in free_by_node.items() if free >= gpus),
+        key=lambda node_id: (free_by_node[node_id], node_id),
+        default=None,
+    )
