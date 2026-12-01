@@ -326,6 +326,10 @@ The last audit ran from 13:40:25 to 13:47:04 IST, **6m 39s** through substantive
 
 The upgrade ran from 14:22:34 to 14:27:37 IST, **5m 03s** through clean-clone verification and the comparison against the prior broker. Counting the entire interval since the 13:47:56 packaging checkpoint gives a cumulative upper bound of **2h 09m 42s** at that point. Codex implemented and tested launch-time pricing, isolation, and aging independently of peer code and ran the matched-seed comparison. I regenerated and checked the bundle after recording this entry.
 
+### Packing and reservation follow-up
+
+The follow-up started at 14:35:57 IST. The clean-clone checks and the full packing replay were confirmed complete at 14:53:53 IST, **17m 56s** after the start. Charging the full interval since the 14:27:37 checkpoint gives a cumulative upper bound of **2h 35m 58s** through that confirmation. Codex implemented and tested queue-aware sizing and estimated reservation backfill, ran the paired trace replays, and checked the final artifact. I regenerated and checked the bundle after recording this entry.
+
 ## Requirement-by-requirement check
 
 | Requirement | Status | Evidence |
