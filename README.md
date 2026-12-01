@@ -52,3 +52,25 @@ Success responses use HTTP 200. Invalid requests return 400, unknown jobs or rou
 Windows use half-open intervals `[start, end)` in integer simulated seconds. An open node accrues through the persisted clock. The provider spend comprises boot, active, idle, and minimum charges at 1.00, 4.50, or 8.50 currency units per node-hour for 1, 4, and 8 GPUs respectively. The report treats those units as USD. Accepted failed boots are billable. A capacity rejection provisions no node.
 
 Each team pays the fraction of the hourly rate corresponding to the GPUs its job holds while running. GPU-hours use the requested GPU count multiplied by elapsed hours, including runtime before failure or cancellation. The report places boot, idle, unused GPU capacity, and minimum top-ups in shared overhead so the team and shared charges reconcile with provider spend. The final billable second carries any top-up to the 10-minute minimum once the node closes. Adjacent windows therefore add to the combined window.
+
+## Trace replay
+
+```sh
+python3 -m broker.replay data/01a_trace.csv
+```
+
+The replay accepted 492 of 494 rows. It excluded CSV lines 88 and 393 for requests of 3 and 16 GPUs. It normalized 15 explicit time-zone offsets to UTC and sorted by UTC instant, using the physical source line to break ties. The trace gives no job identifier, so it retains all 13 exact repeats as independent submissions with distinct line-based client keys.
+
+The queue uses estimates to order work. The simulator ends each replay job at its recorded actual duration and outcome. Both policies reproduced 443 successes, 31 failures, and 18 cancellations. The run continues through the last node release. Costs include startup and idle intervals.
+
+Waits are seconds from submission to start, including failed and cancelled jobs that ran. Percentiles use nearest rank.
+
+| Team | Jobs | 5-minute idle p50 / p95 / p99 | 15-minute idle p50 / p95 / p99 |
+|---|---:|---:|---:|
+| forecast | 64 | 0 / 379 / 454 | 0 / 327 / 479 |
+| nlp | 83 | 60 / 448 / 1,365 | 0 / 443 / 479 |
+| platform | 25 | 0 / 451 / 6,212 | 0 / 780 / 6,196 |
+| speech | 56 | 316 / 722 / 5,079 | 319 / 1,314 / 4,800 |
+| vision | 264 | 2,760 / 7,739 / 8,135 | 2,521 / 7,647 / 8,065 |
+
+The default 5-minute policy cost **$3,059.77**. The 15-minute policy cost **$3,184.81**, an extra **$125.04 (4.09%)**. Keeping nodes warm reduced the number of terminated nodes from 132 to 108 and improved some waits, especially the NLP p99. Platform and speech p95 waits rose, and vision p95 improved by only 92 seconds. I kept the 5-minute default for this workload because the extra spend bought mixed latency gains. Both replays use seed 0. Capacity outages depend on simulated time, while individual boots depend on launch attempt, so a change in launches can change which jobs encounter a given boot delay.
