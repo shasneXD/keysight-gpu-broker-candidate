@@ -17,8 +17,8 @@ def cost_report(broker: Broker, *, start: int, end: int) -> dict:
 
     Open lifetimes accrue through the snapshot time. A closed node's
     minimum-charge top-up belongs to its final billable second. Teams pay
-    for their requested share of a node while their jobs run. Boot, idle,
-    minimum charges, and unused GPU capacity are shared overhead.
+    for their requested share of a node while their jobs run. Shared overhead
+    separates empty-node idle time from unused GPUs on active nodes.
     """
     if type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise ValueError("cost window must have integer seconds with 0 <= start < end")
@@ -59,14 +59,20 @@ def cost_report(broker: Broker, *, start: int, end: int) -> dict:
             top_up_seconds = max(0, MINIMUM_NODE_SECONDS - (stopped - node.launched_at))
             breakdown["minimum"] += top_up_seconds * kind.hourly_rate_cents
 
-    provider = sum(breakdown.values())
+    overhead = {
+        "boot": breakdown["boot"],
+        "idle": breakdown["idle"],
+        "unused_active_capacity": breakdown["active"] - sum(team_rate_seconds.values()),
+        "minimum": breakdown["minimum"],
+    }
     return {
         "start": start,
         "end": end,
         "as_of": now,
-        "provider_cost": _dollars(provider),
-        "shared_overhead_cost": _dollars(provider - sum(team_rate_seconds.values())),
+        "provider_cost": _dollars(sum(breakdown.values())),
+        "shared_overhead_cost": _dollars(sum(overhead.values())),
         "breakdown": {category: _dollars(cost) for category, cost in breakdown.items()},
+        "shared_overhead_breakdown": {category: _dollars(cost) for category, cost in overhead.items()},
         "teams": {
             team: {
                 "gpu_hours": team_gpu_seconds[team] / SECONDS_PER_HOUR,

@@ -99,6 +99,38 @@ class BillingTests(unittest.TestCase):
         team_cost = sum(team["cost"] for team in report["teams"].values())
         self.assertAlmostEqual(report["shared_overhead_cost"], report["provider_cost"] - team_cost)
 
+    def test_overhead_separates_unused_active_capacity_and_empty_node_idle(self):
+        broker = self.open_broker()
+        self.submit(broker, "half-full", gpus=2)
+        broker.advance_to(315)
+
+        full = cost_report(broker, start=0, end=315)
+        overhead = full["shared_overhead_breakdown"]
+        self.assertEqual(list(overhead), ["boot", "idle", "unused_active_capacity", "minimum"])
+        self.assertAlmostEqual(overhead["boot"], 0.30)
+        self.assertAlmostEqual(overhead["idle"], 0.01875)
+        self.assertAlmostEqual(overhead["unused_active_capacity"], 0.0375)
+        self.assertAlmostEqual(overhead["minimum"], 0.35625)
+        self.assertAlmostEqual(full["breakdown"]["active"], 0.075)
+        self.assertAlmostEqual(full["provider_cost"], 0.75)
+        self.assertAlmostEqual(full["shared_overhead_cost"], 0.7125)
+        self.assertAlmostEqual(
+            full["teams"]["vision"]["cost"] + sum(overhead.values()), full["provider_cost"]
+        )
+
+        windows = [
+            cost_report(broker, start=start, end=end)["shared_overhead_breakdown"]
+            for start, end in [(0, 240), (240, 300), (300, 314), (314, 315)]
+        ]
+        self.assertEqual(
+            [window["unused_active_capacity"] for window in windows],
+            [0, overhead["unused_active_capacity"], 0, 0],
+        )
+        self.assertEqual([window["minimum"] for window in windows], [0, 0, 0, overhead["minimum"]])
+        for category, amount in overhead.items():
+            with self.subTest(category=category):
+                self.assertAlmostEqual(sum(window[category] for window in windows), amount)
+
     def test_failed_boot_bills_and_rejected_launches_and_queued_cancellations_do_not(self):
         broker = self.open_broker(capacity_windows=((0, 120),), fail_launches=(3,))
         self.submit(broker, "will-retry")
