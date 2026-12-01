@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from broker.billing import cost_report
 from broker.core import Broker, IdempotencyConflict
 from broker.provider import FakeProvider
 
@@ -266,6 +267,38 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual(Counter(job.team for job in running), {"a": 3, "b": 1})
         self.assertEqual({job.started_at for job in running}, {540})
         self.assertEqual([job.id for job in broker.list_queue()], [team_a[-1].id])
+
+    def test_clock_partitions_and_restarts_preserve_workload_and_bill(self):
+        provider = FakeProvider(
+            boot_delay_seconds=240,
+            capacity_windows=((0, 121),),
+            fail_launches=(4,),
+            capacity_outage_probability=0,
+            boot_failure_probability=0,
+        )
+        reference = Broker(self.database, provider=provider, idle_seconds=20)
+        restarted_path = self.database.with_name("restarted.sqlite3")
+        restarted = Broker(restarted_path, provider=provider, idle_seconds=20)
+        for broker in (reference, restarted):
+            self.submit(broker, "vision-priority", priority="high", duration=240)
+            self.submit(broker, "nlp-batch", team="nlp", gpus=2, duration=310)
+            self.submit(broker, "vision-wide", gpus=8, duration=90, priority="low")
+            self.submit(broker, "speech-small", team="speech", gpus=1, duration=170)
+
+        finish = 2_600
+        reference.advance_to(finish)
+        for checkpoint in (59, 121, 179, 419, 540, 1_080, 1_320, finish):
+            restarted.advance_to(checkpoint)
+            restarted = Broker(restarted_path)
+
+        self.assertEqual(reference.snapshot(), restarted.snapshot())
+        self.assertTrue(all(job.status == "succeeded" for job in restarted.list_jobs()))
+        failed = [node for node in restarted.list_nodes() if node.status == "failed"]
+        self.assertEqual([(node.launched_at, node.ended_at) for node in failed], [(180, 1_080)])
+        self.assertEqual(
+            cost_report(reference, start=0, end=finish),
+            cost_report(restarted, start=0, end=finish),
+        )
 
 
 if __name__ == "__main__":

@@ -35,6 +35,25 @@ class RetrievalTests(unittest.TestCase):
         )
         self.assertGreater(hit["score"], 0.9)
 
+    def test_supplied_raw_logs_retrieve_their_original_records(self):
+        corpus = Path(__file__).resolve().parents[1] / "data" / "01b_failure_logs.jsonl"
+        records = [json.loads(line) for line in corpus.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(records), 59)
+        self.assertEqual(sum(not row["resolution"].strip() for row in records), 3)
+        index = FailureIndex.from_jsonl(corpus)
+
+        for record in records:
+            with self.subTest(failure_id=record["id"]):
+                hits = index.retrieve(record["log"], k=5)["results"]
+                by_id = {hit["id"]: hit for hit in hits}
+                self.assertIn(record["id"], by_id)
+                retrieved = by_id[record["id"]]
+                self.assertEqual(retrieved["log"], record["log"])
+                if record["resolution"].strip():
+                    self.assertEqual(retrieved["resolution"], record["resolution"])
+                else:
+                    self.assertIsNone(retrieved["resolution"])
+
     def test_normalized_mode_resolves_abbreviation(self):
         rows = (
             ("a", "Allocator reports out of memory.", ""),
