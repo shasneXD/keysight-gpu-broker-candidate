@@ -23,12 +23,24 @@ class BrokerCoreTests(unittest.TestCase):
         )
         return Broker(self.database, provider=provider, **settings)
 
-    def submit(self, broker, key, *, team="vision", gpus=4, duration=900):
+    def submit(
+        self,
+        broker,
+        key,
+        *,
+        team="vision",
+        gpus=4,
+        duration=900,
+        priority="normal",
+        actual_seconds=None,
+    ):
         return broker.submit(
             team=team,
             gpus=gpus,
             estimated_seconds=duration,
+            priority=priority,
             client_key=key,
+            actual_seconds=actual_seconds,
         )
 
     def test_repeated_submission_and_payload_conflict_survive_restart(self):
@@ -195,6 +207,41 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual(replacement.status, "running")
         self.assertEqual(replacement.node_id, running[0].node_id)
         self.assertEqual(len(broker.list_nodes()), 10)
+
+    def test_queue_uses_priority_team_load_and_estimate_without_preempting(self):
+        broker = self.open_broker()
+        loaded = [self.submit(broker, f"loaded-{i}", team="loaded", gpus=8) for i in range(8)]
+        holders = [self.submit(broker, f"holder-{i}", team="holder", gpus=8) for i in range(2)]
+        broker.advance_to(240)
+
+        loaded_normal = self.submit(broker, "loaded-normal", team="loaded", gpus=8, duration=5)
+        unloaded_low = self.submit(
+            broker, "unloaded-low", team="unloaded", gpus=8, duration=1, priority="low"
+        )
+        long_estimate = self.submit(
+            broker, "long-estimate", team="fresh", gpus=8, duration=60, actual_seconds=1
+        )
+        loaded_high = self.submit(
+            broker, "loaded-high", team="loaded", gpus=8, duration=120, priority="high"
+        )
+        short_estimate = self.submit(
+            broker, "short-estimate", team="fresh", gpus=8, duration=30, actual_seconds=120
+        )
+
+        self.assertEqual(
+            [job.id for job in broker.list_queue()],
+            [job.id for job in (loaded_high, short_estimate, long_estimate, loaded_normal, unloaded_low)],
+        )
+        self.assertTrue(all(broker.get(job.id).status == "running" for job in loaded + holders))
+
+        broker.advance_to(241)
+        broker.complete(holders[0].id)
+        self.assertEqual(broker.get(loaded_high.id).started_at, 241)
+        self.assertEqual(broker.get(short_estimate.id).status, "queued")
+        broker.complete(holders[1].id)
+        self.assertEqual(broker.get(short_estimate.id).started_at, 241)
+        self.assertEqual(broker.get(long_estimate.id).status, "queued")
+        self.assertEqual(broker.get(loaded_normal.id).status, "queued")
 
 
 if __name__ == "__main__":
