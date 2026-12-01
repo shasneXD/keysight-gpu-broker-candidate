@@ -4,10 +4,8 @@ from collections import defaultdict
 from fractions import Fraction
 
 from .core import Broker, Job
-from .provider import NODE_TYPES
 
 
-MINIMUM_NODE_SECONDS = 10 * 60
 SECONDS_PER_HOUR = 60 * 60
 CENTS_PER_DOLLAR = 100
 
@@ -40,7 +38,7 @@ def cost_report(broker: Broker, *, start: int, end: int) -> dict:
     team_gpu_seconds: dict[str, int] = defaultdict(int)
     team_rate_seconds: dict[str, Fraction] = defaultdict(Fraction)
     for node in nodes:
-        kind = NODE_TYPES[node.node_type]
+        rate = node.hourly_rate_cents
         stopped = now if node.ended_at is None else node.ended_at
         boot_seconds = _overlap(start, window_end, node.launched_at, min(node.event_at, stopped))
         ready_seconds = _overlap(start, window_end, node.event_at, stopped)
@@ -49,15 +47,15 @@ def cost_report(broker: Broker, *, start: int, end: int) -> dict:
             active_intervals.append((started, ended))
             gpu_seconds = (ended - started) * job.gpus
             team_gpu_seconds[job.team] += gpu_seconds
-            team_rate_seconds[job.team] += Fraction(gpu_seconds * kind.hourly_rate_cents, kind.gpus)
+            team_rate_seconds[job.team] += Fraction(gpu_seconds * rate, node.gpus)
 
         active_seconds = _union_seconds(active_intervals)
-        breakdown["boot"] += boot_seconds * kind.hourly_rate_cents
-        breakdown["active"] += active_seconds * kind.hourly_rate_cents
-        breakdown["idle"] += (ready_seconds - active_seconds) * kind.hourly_rate_cents
+        breakdown["boot"] += boot_seconds * rate
+        breakdown["active"] += active_seconds * rate
+        breakdown["idle"] += (ready_seconds - active_seconds) * rate
         if node.ended_at is not None and start <= stopped - 1 < window_end:
-            top_up_seconds = max(0, MINIMUM_NODE_SECONDS - (stopped - node.launched_at))
-            breakdown["minimum"] += top_up_seconds * kind.hourly_rate_cents
+            top_up_seconds = max(0, node.minimum_bill_seconds - (stopped - node.launched_at))
+            breakdown["minimum"] += top_up_seconds * rate
 
     overhead = {
         "boot": breakdown["boot"],

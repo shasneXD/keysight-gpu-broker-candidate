@@ -314,6 +314,74 @@ class BrokerCoreTests(unittest.TestCase):
             with self.subTest(start=start, end=end):
                 self.assertAlmostEqual(cost_report(resumed, start=start, end=end)["provider_cost"], 0.375)
 
+    def test_isolation_packs_only_for_the_owner_and_swaps_idle_capacity_at_cap(self):
+        broker = self.open_broker(
+            isolate_teams=True, idle_seconds=900, capacity_windows=((241, 301),)
+        )
+        first = self.submit(broker, "a-1", team="a", gpus=2)
+        second = self.submit(broker, "a-2", team="a", gpus=2)
+        foreign = self.submit(broker, "b-1", team="b", gpus=2)
+        for index in range(8):
+            self.submit(broker, f"holder-{index}", team="holder", gpus=8)
+        broker.advance_to(240)
+
+        first_node = broker.get(first.id).node_id
+        foreign_node = broker.get(foreign.id).node_id
+        self.assertEqual(broker.get(second.id).node_id, first_node)
+        self.assertNotEqual(foreign_node, first_node)
+        self.assertEqual(len(broker.list_nodes()), 10)
+
+        broker.advance_to(241)
+        broker.complete(foreign.id)
+        incoming = self.submit(broker, "c-1", team="c", gpus=1)
+        broker.advance_to(300)
+        broker = Broker(self.database)
+        self.assertEqual(broker.get(incoming.id).status, "queued")
+        self.assertEqual(
+            {node.id: node.status for node in broker.list_nodes()}[foreign_node], "ready"
+        )
+
+        broker.advance_to(301)
+        nodes = {node.id: node for node in broker.list_nodes()}
+        self.assertEqual((nodes[foreign_node].status, nodes[foreign_node].ended_at), ("terminated", 301))
+        self.assertEqual(sum(node.status in {"booting", "ready"} for node in nodes.values()), 10)
+        broker.advance_to(541)
+        placed = broker.get(incoming.id)
+        self.assertEqual(placed.started_at, 541)
+        self.assertNotIn(placed.node_id, {first_node, foreign_node})
+        self.assertEqual(broker.get(first.id).status, "running")
+
+    def test_aging_promotes_an_old_low_job_during_sustained_high_traffic(self):
+        broker = self.open_broker(aging_seconds=30)
+        incumbents = [
+            self.submit(broker, f"holder-{index}", team="holder", gpus=8)
+            for index in range(10)
+        ]
+        broker.advance_to(240)
+        slow_high = self.submit(
+            broker, "slow-high", team="high", gpus=8, duration=120, priority="high"
+        )
+        old_low = self.submit(broker, "low", team="low", gpus=8, duration=90, priority="low")
+        broker.advance_to(250)
+        high = [
+            self.submit(broker, f"high-{index}", team="high", gpus=8, duration=15, priority="high")
+            for index in range(6)
+        ]
+        broker.complete(incumbents[0].id)
+        broker.advance_to(299)
+        self.assertEqual([broker.get(job.id).started_at for job in high[:4]], [250, 265, 280, 295])
+        self.assertEqual(broker.get(old_low.id).status, "queued")
+        self.assertEqual(broker.list_queue()[0].id, high[4].id)
+
+        broker = Broker(self.database)
+        broker.advance_to(300)
+        self.assertEqual(broker.list_queue()[0].id, old_low.id)
+        broker.advance_to(310)
+        self.assertEqual(broker.get(old_low.id).started_at, 310)
+        self.assertEqual(broker.get(high[4].id).status, "queued")
+        self.assertEqual(broker.get(slow_high.id).status, "queued")
+        self.assertEqual(broker.get(incumbents[1].id).status, "running")
+
     def test_clock_partitions_and_restarts_preserve_workload_and_bill(self):
         provider = FakeProvider(
             boot_delay_seconds=240,

@@ -144,6 +144,8 @@ def main() -> None:
     parser.add_argument("--db", default="broker.sqlite3", help="Path to the SQLite state file")
     parser.add_argument("--idle-seconds", type=int, help="Idle timeout for a new state file")
     parser.add_argument("--start-at", type=int, help="Simulated start second for a new state file")
+    parser.add_argument("--isolate-teams", action="store_true", default=None, help="Use team-owned nodes in a new state file")
+    parser.add_argument("--aging-seconds", type=int, help="Seconds per queue-priority promotion in a new state file")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Failure log JSONL to index")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -151,7 +153,13 @@ def main() -> None:
 
     try:
         failure_index = FailureIndex.from_jsonl(args.corpus, mode="normalized")
-        broker = Broker(args.db, idle_seconds=args.idle_seconds, start_at=args.start_at)
+        broker = Broker(
+            args.db,
+            idle_seconds=args.idle_seconds,
+            start_at=args.start_at,
+            isolate_teams=args.isolate_teams,
+            aging_seconds=args.aging_seconds,
+        )
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     with BrokerHTTPServer((args.host, args.port), broker, failure_index) as server:
