@@ -8,6 +8,8 @@ Extending the idle timeout to 15 minutes raised spend from **$3,059.77** to **$3
 
 Reproduce both policies with `python3 -B -m broker.replay data/01a_trace.csv`. See the [per-team wait percentiles](#trace-replay).
 
+I kept the shared scheduler as the default. On the same 492 jobs and three provider seeds, the new packing policies left shared utilization effectively flat. Queue-aware sizing improved isolated high-priority waits, but every isolated policy missed the 10-minute p95 target. See the [packing and reservation replay](#packing-and-reservation-replay).
+
 ## Verify from a clean checkout
 
 For a bundle handoff, start with `git clone /path/to/submission.bundle reviewer-run`. Run these commands from the checkout root.
@@ -24,6 +26,7 @@ python3 -B -m broker.probes --check-ambiguity --probes data/final_ambiguity_prob
 |---|---|
 | [Broker and HTTP](#scheduling-and-persistence) | Tests cover duplicate submission, failure recovery, GPU placement and the cap, cancellation, per-placement fairness, and identical billing and state when clock advances are split across restarts. |
 | [Billing and trace replay](#trace-replay) | 492 valid jobs and two rejected rows, with wait percentiles per team. Provider spend is $3,059.77 with 5-minute idle and $3,184.81 with 15-minute idle. |
+| [Packing and wait guardrail](#packing-and-reservation-replay) | 24 matched runs compare queue-aware sizing and reserved backfill across shared and isolated pools. The report gives utilization, spend, each team's p95, and the high-priority guardrail result for every seed. |
 | [Supplied retrieval evaluation](#failure-log-retrieval) | Precision@3 and @5 are both 1.0000 on the 18 answerable development queries. All six supplied no-match queries return empty. A raw-input check covers all 59 corpus records and the three unknown resolutions. |
 | [Independent retrieval checks](#final-check-of-ambiguity-alternatives) | The full response covers both plausible causes in 4 of 7 fresh ambiguous cases. The ranked results alone cover both in 2 of 7. |
 
@@ -55,7 +58,7 @@ The example uses a fresh database. Use the returned job ID when sharing or reusi
 | `GET /jobs/{id}` | Returns the current job. |
 | `POST /jobs/{id}/cancel` | Cancels a queued or running job and returns it. Repeating a successful cancellation returns the same job. |
 | `POST /jobs/{id}/complete` | Completes a running job with JSON containing optional `outcome` (`succeeded` by default or `failed`). |
-| `GET /queue` | Returns queued jobs in current scheduling order. |
+| `GET /queue` | Returns queued jobs in current priority and fairness order. Placement also depends on node availability and the configured policy. |
 | `GET /nodes` | Returns observed node state with ID, node type, status, launch time, idle-since time, and end time. A boot failure becomes visible at its simulated provider report time. |
 | `GET /cost?start=SECONDS&end=SECONDS` | Returns per-team GPU-hours and charge, provider spend and its breakdown, and shared overhead split by source for the requested window. |
 | `GET /clock` | Returns the current simulated second as `now`. |
@@ -127,6 +130,46 @@ Isolation assigns a node to one team for its lifetime. At the cap, the simulator
 Each accepted launch records the GPU count, rate, and minimum billable duration. Legacy simulator nodes keep their original fixed rates. With unchanged prices, the default replay matched the earlier broker. A focused test doubles the catalogue rate across a restart and checks that a completed rental still costs $0.75 while an equivalent new rental costs $1.50.
 
 The restart test covers the simulator's atomic state boundary. Recovery after an external provider accepts a launch and loses its acknowledgement needs separate durable intent, quota reservation, and reconciliation by provider token.
+
+### Packing and reservation replay
+
+```sh
+python3 -B -m broker.replay data/01a_trace.csv --compare-packing
+```
+
+Each of the 24 runs uses the same 492 accepted jobs, retains all 13 exact repeats, and applies the same prices and five-minute idle timeout. Shared and isolated controls both run on seeds 0, 1, and 2. All six control runs matched the previous broker at `7633806` exactly on these metrics.
+
+- **Queue-aware sizing.** With two node slots left or fewer, project whether queued jobs can use the free slots on eligible ready or booting nodes. Choose a larger node if it fits more of the remaining jobs and fills at least 75% of the proposed node. Isolation limits the projection to the triggering team's jobs and nodes.
+- **Reserved backfill.** When launches are blocked by the cap or provider retry, look for one compatible ready node for the oldest eligible 8-GPU job at the highest effective priority among wide jobs with a forecast. Eligible boot capacity can cover the job. A younger job at the same or lower effective priority can use the protected node if its estimate fits before the predicted start, and cannot evict it during an isolated swap. Forecasts use configured estimates, so overruns can delay the reserved start. Running work is never preempted.
+
+Both options are off by default. To try them together, create a new API database with the following command. Add `--isolate-teams` to try the same configuration with team-owned nodes. Policy choices persist with the database.
+
+```sh
+python3 -m broker.api --db packing.sqlite3 --queue-sizing --reserved-backfill
+```
+
+The guardrail for this experiment requires high-priority p95 **below 600 seconds on each seed**. The brief asks for per-team wait percentiles and total cost and presents a 10-minute start as a stakeholder preference. For the separate starts column, a wait of exactly 600 seconds counts. Spend, utilization, and start counts below are the medians of the three runs. Utilization includes all leased GPU time, including boot, active, and idle periods.
+
+| Pool and policy | Spend | Utilization | High-priority p95 by seed (s) | Starts by 10 min | Seeds passing |
+|---|---:|---:|---:|---:|---:|
+| Shared, default | $3,059.77 | 73.89% | 450 / 449 / 446 | 323 | 3/3 |
+| Shared, sizing | $3,059.77 | 73.89% | 450 / 449 / 446 | 323 | 3/3 |
+| Shared, backfill | $3,059.76 | 73.89% | 450 / 449 / 446 | 323 | 3/3 |
+| Shared, both | $3,059.76 | 73.89% | 450 / 449 / 446 | 323 | 3/3 |
+| Isolated, default | $2,878.00 | 79.75% | 977 / 785 / 1,208 | 281 | 0/3 |
+| Isolated, sizing | $2,911.79 | 78.60% | 618 / 628 / 795 | 289 | 0/3 |
+| Isolated, backfill | $2,877.47 | 79.75% | 977 / 628 / 1,208 | 280 | 0/3 |
+| Isolated, both | $2,920.05 | 78.33% | 692 / 628 / 1,291 | 290 | 0/3 |
+
+| Pool and policy | Forecast p95 (s) | NLP p95 (s) | Platform p95 (s) | Speech p95 (s) | Vision p95 (s) |
+|---|---:|---:|---:|---:|---:|
+| Shared, all four policies | 379 | 448 | 451 | 1,198 | 7,720 |
+| Isolated, default | 1,673 | 1,418 | 2,105 | 1,567 | 14,932 |
+| Isolated, sizing | 1,440 | 1,329 | 576 | 2,127 | 8,367 |
+| Isolated, backfill | 1,673 | 1,343 | 2,168 | 1,499 | 14,932 |
+| Isolated, both | 1,508 | 1,329 | 576 | 2,009 | 8,367 |
+
+Isolated sizing reduced median high-priority p95 from 977 to 628 seconds. At the 977-second observation in the seed 0 control, an urgent 8-GPU Speech job waited 708 seconds before its eventual node was launched, then 269 seconds for that node to boot. Platform's median p95 fell from 2,105 to 576 seconds and Vision's from 14,932 to 8,367 seconds. Speech's p95 rose by 560 seconds, spend rose by $33.79, and utilization fell by 1.15 percentage points. The isolated pool needs further work before adoption under this guardrail. Reservation backfill protects an older wide job in targeted contention tests, with negligible utilization change on the supplied trace.
 
 ## Failure-log retrieval
 
@@ -231,7 +274,7 @@ On the same seven fresh ambiguous queries, the top-five ranking covered both pla
 
 ## Scope and next steps
 
-The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would look for ways to protect wait times under team isolation and explore different aging intervals. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
+The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would measure the cost and wait impact of keeping compatible capacity warm for urgent jobs in an isolated pool. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
 
 ## Private handoff
 
@@ -251,7 +294,7 @@ git clone --bare --single-branch --no-tags --branch "$(git branch --show-current
 
 The bundle is at `$export_dir/assessment.git/submission.bundle`. Clone it into a fresh directory and follow the verification and startup commands above. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
 
-The final verification used a fresh bundle clone. All 51 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the shared overhead fields, the observed node view, and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
+The final verification used a fresh bundle clone. All 67 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. The two idle-policy replays reproduced their prior waits and spend. The clone also reproduced the 24 packing runs, the supplied retrieval evaluation, the independent probes, and the documented API startup and restart. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
 
 ## Timing and tools
 
@@ -282,3 +325,20 @@ The last audit ran from 13:40:25 to 13:47:04 IST, **6m 39s** through substantive
 ### Controlled policy upgrade
 
 The upgrade ran from 14:22:34 to 14:27:37 IST, **5m 03s** through clean-clone verification and the comparison against the prior broker. Counting the entire interval since the 13:47:56 packaging checkpoint gives a cumulative upper bound of **2h 09m 42s** at that point. Codex implemented and tested launch-time pricing, isolation, and aging independently of peer code and ran the matched-seed comparison. I regenerated and checked the bundle after recording this entry.
+
+## Requirement-by-requirement check
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| 1. Idempotent job submission | **Verified** | Core and HTTP tests retry the same key and check conflicting payloads. |
+| 2. Placement and provider failure | **Verified** | Core tests cover one-node placement, the 10-node cap, provider retry, and accepted boots that fail. |
+| 3. Configurable idle reaping | **Verified** | Clock tests cover the idle threshold and a node receiving work again. |
+| 4. Lifecycle and cancellation | **Verified** | Core and HTTP tests check queued and running cancellations and release of running capacity. |
+| 5. Team fairness | **Verified** | Per-placement reordering has a contention test. The [policy results](#controlled-scheduling-comparison) show the effect on each team's waits. |
+| 6. GPU-hours and cost by window | **Verified** | Billing tests reconcile team use, shared overhead, the provider bill, and adjacent windows. |
+| 7. Simulator restart safety | **Verified** | A direct comparison checks the same jobs, nodes, finish times, and final bill with and without a restart. |
+| 8. Trace replay and comparison | **Verified** | The [replay](#trace-replay) reports accepted and rejected rows, per-team percentiles, spend, and matched policy experiments. |
+| 9. HTTP interface | **Verified** | The documented endpoints are covered by HTTP tests and a clean-clone smoke run. |
+| Retrieval role track | **Verified** | The supplied evaluation and two independent probe commands run from the clone. Hidden queries remain unverified. |
+| Reproducibility and handoff | **Verified** | The documented startup, tests, evaluation, and bundle refs were checked from a clean clone. |
+| Optional interruptible nodes | **Not done** | Cut to preserve time for the core, trace, and retrieval. |
