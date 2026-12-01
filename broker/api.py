@@ -1,0 +1,143 @@
+"""Small JSON HTTP interface for the local broker simulation."""
+
+import argparse
+import json
+from dataclasses import asdict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from .billing import cost_report
+from .core import Broker, IdempotencyConflict, JobStateConflict
+
+
+MAX_REQUEST_BYTES = 1024 * 1024
+
+
+class RequestError(ValueError):
+    def __init__(self, status: HTTPStatus, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class BrokerHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address: tuple[str, int], broker: Broker):
+        self.broker = broker
+        super().__init__(address, BrokerHandler)
+
+
+class BrokerHandler(BaseHTTPRequestHandler):
+    server: BrokerHTTPServer
+
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
+        self._handle()
+
+    def _handle(self) -> None:
+        try:
+            payload = self._dispatch()
+        except RequestError as error:
+            self._write_json(error.status, {"error": str(error)})
+        except (IdempotencyConflict, JobStateConflict) as error:
+            self._write_json(HTTPStatus.CONFLICT, {"error": str(error)})
+        except KeyError:
+            self._write_json(HTTPStatus.NOT_FOUND, {"error": "Unknown job"})
+        except ValueError as error:
+            self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+        else:
+            self._write_json(HTTPStatus.OK, payload)
+
+    def _dispatch(self) -> dict:
+        url = urlsplit(self.path)
+        broker = self.server.broker
+        if self.command == "GET":
+            if url.path == "/queue":
+                return {"jobs": [asdict(job) for job in broker.list_queue()]}
+            if url.path == "/nodes":
+                return {"nodes": [asdict(node) for node in broker.list_nodes()]}
+            if url.path == "/cost":
+                params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+                if params.keys() != {"start", "end"} or any(len(values) != 1 for values in params.values()):
+                    raise ValueError("Supply one start and one end query parameter")
+                return cost_report(broker, start=int(params["start"][0]), end=int(params["end"][0]))
+            if url.path == "/clock":
+                return {"now": broker.now}
+        elif self.command == "POST":
+            if url.path == "/jobs":
+                body = self._read_json(
+                    required={"team", "gpus", "estimated_seconds", "client_key"},
+                    optional={"priority"},
+                )
+                return asdict(broker.submit(**body))
+            if url.path == "/clock/advance":
+                body = self._read_json(required={"to"})
+                broker.advance_to(body["to"])
+                return {"now": broker.now}
+
+        parts = url.path.split("/")
+        if len(parts) >= 3 and parts[1] == "jobs" and parts[2]:
+            job_id = parts[2]
+            if self.command == "GET" and len(parts) == 3:
+                return asdict(broker.get(job_id))
+            if self.command == "POST" and len(parts) == 4:
+                if parts[3] == "cancel":
+                    return asdict(broker.cancel(job_id))
+                if parts[3] == "complete":
+                    body = self._read_json(required=set(), optional={"outcome"})
+                    return asdict(broker.complete(job_id, **body))
+        raise RequestError(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+
+    def _read_json(self, *, required: set[str], optional: set[str] | None = None) -> dict:
+        if self.headers.get_content_type() != "application/json":
+            raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Use application/json")
+        size_header = self.headers.get("Content-Length")
+        if size_header is None:
+            raise RequestError(HTTPStatus.LENGTH_REQUIRED, "Supply Content-Length")
+        size = int(size_header)
+        if size < 0:
+            raise ValueError("Content-Length must be nonnegative")
+        if size > MAX_REQUEST_BYTES:
+            raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 1 MiB")
+        body = json.loads(self.rfile.read(size).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("Request body must be a JSON object")
+        missing = required - body.keys()
+        unknown = body.keys() - required - (optional or set())
+        if missing:
+            raise ValueError(f"Missing fields: {', '.join(sorted(missing))}")
+        if unknown:
+            raise ValueError(f"Unknown fields: {', '.join(sorted(unknown))}")
+        return body
+
+    def _write_json(self, status: HTTPStatus, payload: dict) -> None:
+        data = json.dumps(payload, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", default="broker.sqlite3", help="Path to the SQLite state file")
+    parser.add_argument("--idle-seconds", type=int, help="Idle timeout for a new state file")
+    parser.add_argument("--start-at", type=int, help="Simulated start second for a new state file")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+
+    broker = Broker(args.db, idle_seconds=args.idle_seconds, start_at=args.start_at)
+    with BrokerHTTPServer((args.host, args.port), broker) as server:
+        host, port = server.server_address
+        print(f"Broker listening on http://{host}:{port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
