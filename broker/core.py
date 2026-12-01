@@ -410,13 +410,17 @@ class Broker:
         reserved: tuple[Job, SlotReservation] | None = None
         wide_gpus = max(JOB_GPU_COUNTS)
         if state.reserved_backfill and (live_count == MAX_NODES or state.retry_at is not None):
+            forecast_booting = booting.copy()
             wide_jobs = sorted(
                 (job for job in pending if job.gpus == wide_gpus),
                 key=lambda job: (_effective_priority(state, job), job.submitted_at, job.id),
             )
             for wide in wide_jobs:
-                if fit(ready, wide) is None and fit(booting, wide) is not None:
-                    continue
+                if fit(ready, wide) is None:
+                    boot_node = fit(forecast_booting, wide)
+                    if boot_node is not None:
+                        forecast_booting[boot_node] -= wide.gpus
+                        continue
                 forecast = self._reservation_for(state, ready, wide)
                 if forecast is not None:
                     reserved = wide, forecast

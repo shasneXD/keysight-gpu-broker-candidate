@@ -316,6 +316,35 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual((started.status, started.node_id, started.started_at), ("running", blocker.node_id, 420))
         self.assertEqual(reopened.get(uncertain.id).status, "queued")
 
+    def test_one_booting_wide_node_cannot_cover_two_queued_wide_jobs(self):
+        broker = self.open_broker(reserved_backfill=True)
+        ready_soon = self.submit(broker, "primer", team="primer", gpus=8, duration=60)
+        for index in range(8):
+            self.submit(broker, f"holder-{index}", team="holders", gpus=8, duration=3_000)
+        broker.advance_to(300)
+        self.submit(broker, "half", team="half", gpus=4, duration=60)
+
+        broker.advance_to(301)
+        first = self.submit(broker, "first-wide", team="first", gpus=8, duration=600)
+        broker.advance_to(302)
+        second = self.submit(broker, "second-wide", team="second", gpus=8, duration=600)
+        broker.advance_to(303)
+        younger = self.submit(broker, "younger", team="younger", gpus=1, duration=300)
+
+        (booting,) = [node for node in broker.list_nodes() if node.status == "booting"]
+        self.assertEqual((booting.gpus, booting.event_at), (8, 541))
+        self.assertEqual(younger.status, "queued")
+        self.assertEqual(len(broker.list_nodes()), 10)
+
+        reopened = Broker(self.database)
+        reopened.advance_to(360)
+        placed = reopened.get(first.id)
+        self.assertEqual(placed.started_at, 360)
+        self.assertEqual(placed.node_id, reopened.get(ready_soon.id).node_id)
+        reopened.advance_to(541)
+        self.assertEqual(reopened.get(second.id).started_at, 541)
+        self.assertEqual(reopened.get(younger.id).status, "queued")
+
     def test_reserved_wide_slot_blocks_a_younger_foreign_idle_eviction(self):
         broker = self.open_broker(isolate_teams=True, reserved_backfill=True)
         incumbent = self.submit(broker, "incumbent", team="wide", gpus=8, duration=60)
