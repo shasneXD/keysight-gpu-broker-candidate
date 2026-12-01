@@ -87,7 +87,9 @@ python3 -B -m broker.evaluate --mode both
 
 The API builds a local index from the supplied 59-log corpus. It returns the recorded resolution verbatim when present, JSON `null` when the record has no resolution, and an empty list when a query has too little direct evidence. Scores order results and should be read as similarities.
 
-The baseline uses word TF-IDF cosine over each log and resolution. The default mode filters repetitive diagnostic boilerplate and doubles the lexical weight of concept tags generated from recognized technical synonyms and phrases. Unknown query words carry unit IDF to temper incidental matches. The strongest direct cosine must reach 0.22. An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. It keeps results above 35% of the strongest direct match. This lets different error messages surface together when their recorded fix agrees. It can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
+The baseline uses word TF-IDF cosine over each log and resolution. The default mode filters repetitive diagnostic boilerplate, including quoted routine log lines, and doubles the weight of concept tags generated from technical synonyms or paired context and symptom terms. Longer queries need a shared concept or at least two meaningful shared words. A recognized diagnostic concept reduces the weight of unrecognized query words. The strongest direct cosine must reach 0.22.
+
+An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. Results must exceed 35% of the strongest direct match. This can surface different error messages with the same recorded fix and can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
 
 The supplied queries were development data with labels read by the evaluator. Each precision denominator stays fixed at `k`, including when fewer results come back. Macro precision averages the 18 answerable queries. The six no-match queries are counted separately.
 
@@ -102,7 +104,7 @@ The supplied queries were development data with labels read by the evaluator. Ea
 python3 -B -m broker.probes
 ```
 
-The initial configuration was frozen at `d3ef362` before a separate AI agent authored the 14 queries using the corpus. The agent had access to the corpus and received no ranking outputs or supplied query labels.
+The initial configuration was frozen at `d3ef362` before a separate AI agent authored the 14 queries using the corpus. The agent had access to the corpus and received no ranking outputs or supplied query labels. Run the command above from commit `a290b60` to reproduce this initial experiment. On the supplied set the initial configuration also scored 1.0000 at precision@3, 0.9778 at @5, and 6 of 6 on no-match.
 
 | Probe kind | Observed result for the initial freeze |
 |---|---|

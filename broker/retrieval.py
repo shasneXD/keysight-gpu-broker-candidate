@@ -28,6 +28,14 @@ _ROUTINE_PREFIXES = (
     "warn deprecated flag ",
     "warn slow dataloader:",
 )
+_QUOTED_ROUTINE = re.compile(
+    r"""(["'`])\s*(?:{}).*?\1""".format("|".join(map(re.escape, _ROUTINE_PREFIXES)))
+)
+_SCHEDULER_PLACEMENT = re.compile(
+    r"\b(?:info\s+)?scheduler:\s*job\s+[\w.-]+\s+"
+    r"(?:placed|scheduled)\s+on\s+node\s+[\w.-]+"
+)
+_ASCII_QUOTES = str.maketrans("‘’“”", "''\"\"")
 
 # Recognize interchangeable wording for technical signals while retaining the
 # original words. These patterns never produce corpus IDs or result groups.
@@ -100,6 +108,56 @@ _ALIASES = tuple(
     )
 )
 
+# Two cues must occur in the same sentence or log line. A component name
+# alone does not indicate that it caused the failure.
+_CUE_PAIRS = tuple(
+    (term, re.compile(context), re.compile(symptom))
+    for term, context, symptom in (
+        (
+            "memory_limit",
+            r"\b(?:accelerators?|cuda|device memory|gpus?|graphics cards?|video memory|vram)\b",
+            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
+            r"(?:allocate|reserve|fit|hold)|(?:too big|too large) to fit|"
+            r"(?:no|not enough|too little|needs? more) (?:free |remaining )?"
+            r"(?:room|memory|capacity|bytes)|(?:allocat\w*|reserv\w*)\b.{0,24}"
+            r"\b(?:fail\w*|reject\w*|denied))\b",
+        ),
+        (
+            "dataset_access",
+            r"\b(?:data sets?|datasets?|data partitions?|parquet|shards?|training data|"
+            r"input (?:files?|data|folders?|director(?:y|ies))|"
+            r"(?:mounted|shared) (?:input |data )?(?:files?|folders?|director(?:y|ies)|volumes?))\b",
+            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
+            r"(?:access|find|load|locate|open|reach|read|see)|missing|inaccessible|"
+            r"unreadable|permission denied|access (?:denied|refused))\b",
+        ),
+        (
+            "nonfinite",
+            r"\b(?:loss(?:es)?|objectives?|gradients?|cost function|optimization metric)\b",
+            r"\b(?:blew up|blow\w* up|shot up|unbounded|skyrocket\w*|spik\w*|"
+            r"without (?:bound|limit)|out of control|off the scale|"
+            r"(?:jumps?|jumped) (?:sharply|orders? of magnitude))\b",
+        ),
+        (
+            "full_disk",
+            r"\b(?:disks?|scratch|storage|staging (?:area|disk|drive|volume)|"
+            r"temp(?:orary)? (?:space|storage|drive|disk|volume|folder))\b",
+            r"\b(?:fill\w* up|filled to capacity|ran out of (?:space|room)|no (?:space|room) left|"
+            r"capacity exhausted|(?:out|short) of (?:space|room|bytes))\b",
+        ),
+        (
+            "gpu_library_compatibility",
+            r"\b(?:cuda|cudnn|cublas|torch|nvidia|gpus?|shared librar\w*|"
+            r"(?:dynamic|runtime) linker)\b",
+            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
+            r"(?:load|import|resolve|link|open)|(?:missing|unresolved|incompatible) "
+            r"(?:symbols?|librar\w*|modules?|dependenc\w*))\b",
+        ),
+    )
+)
+_CLAUSE_BOUNDARY = re.compile(r"[\n!?;]+|(?<=[a-z])\.\s+")
+_CONTEXT_WORDS = frozenset("api data gpu model node system training worker".split())
+
 # Cosine values are similarities, not probabilities. Require direct evidence
 # before applying the weaker related-resolution score.
 _MIN_SIMILARITY = 0.22
@@ -154,10 +212,19 @@ def _tokens(text: str, *, normalized: bool) -> Counter:
     if not normalized:
         return Counter(word for word in _WORD.findall(text) if word not in _STOP_WORDS)
 
-    text = "\n".join(line for line in text.splitlines()
-                     if not line.lstrip().startswith(_ROUTINE_PREFIXES))
+    text = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(_ROUTINE_PREFIXES)
+    ).translate(_ASCII_QUOTES)
+    text = _QUOTED_ROUTINE.sub(" ", text)
+    text = _SCHEDULER_PLACEMENT.sub(" ", text)
     words = Counter(word for word in _WORD.findall(text) if word not in _GENERIC_WORDS)
-    words.update(_CONCEPT_PREFIX + term for term, pattern in _ALIASES if pattern.search(text))
+    concepts = {term for term, pattern in _ALIASES if pattern.search(text)}
+    clauses = _CLAUSE_BOUNDARY.split(text)
+    concepts.update(
+        term for term, context, symptom in _CUE_PAIRS
+        if any(context.search(clause) and symptom.search(clause) for clause in clauses)
+    )
+    words.update(_CONCEPT_PREFIX + term for term in sorted(concepts))
     return words
 
 
@@ -175,12 +242,22 @@ def _vector(counts: Counter, idf: dict[str, float], *, unknown_idf: float) -> di
     return {term: weight / norm for term, weight in weights.items()}
 
 
+def _has_direct_evidence(query_terms: set[str], document: dict[str, float]) -> bool:
+    shared = query_terms.intersection(document)
+    if any(term.startswith(_CONCEPT_PREFIX) for term in shared):
+        return True
+    meaningful = {term for term in shared - _CONTEXT_WORDS if not term.isdecimal()}
+    # Keep deliberate one-word keyword lookups, and reject one accidental
+    # overlap in a longer question.
+    return len(meaningful) >= min(2, len(query_terms))
+
+
 class FailureIndex:
     """An in-memory TF-IDF index suitable for a small corpus.
 
     Baseline mode uses word-based TF-IDF cosine similarity. Normalized mode
-    removes known routine log lines, recognizes common aliases, and weakly
-    transfers evidence among records with the same recorded resolution.
+    removes known routine log lines and recognizes diagnostic wording.
+    Records need direct evidence or share a recorded resolution with one that does.
     """
 
     def __init__(self, failures: list[_Failure], *, mode: str = "normalized"):
@@ -214,9 +291,15 @@ class FailureIndex:
             raise ValueError("k must be an integer between 1 and 20")
 
         query_counts = _tokens(query, normalized=self._normalized)
-        query_vector = _vector(
-            query_counts, self._idf, unknown_idf=1 if self._normalized else 0,
-        )
+        query_terms = set(query_counts)
+        unknown_idf = 0.0
+        if self._normalized:
+            known_concept = any(
+                term.startswith(_CONCEPT_PREFIX) and term in self._idf for term in query_terms
+            )
+            # Conversational detail adds little when a specific known symptom is present.
+            unknown_idf = 0.25 if known_concept else 1.0
+        query_vector = _vector(query_counts, self._idf, unknown_idf=unknown_idf)
         if not query_vector:
             return []
         scores = [
@@ -226,6 +309,10 @@ class FailureIndex:
         ]
         minimum = 0.0
         if self._normalized:
+            scores = [
+                score if _has_direct_evidence(query_terms, vector) else 0.0
+                for score, vector in zip(scores, self._vectors)
+            ]
             best = max(scores, default=0.0)
             if best < _MIN_SIMILARITY:
                 return []

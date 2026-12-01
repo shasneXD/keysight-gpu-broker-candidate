@@ -58,6 +58,48 @@ class RetrievalTests(unittest.TestCase):
             with self.subTest(expected_id=expected_id):
                 self.assertEqual(index.search(query, k=1)[0]["id"], expected_id)
 
+    def test_compositional_cues_in_conversational_questions(self):
+        index = self.index(
+            ("memory", "CudaError: OOM when writing weights.", "Try microbatching."),
+            ("input", "Manifest dataset permissions are invalid.", "Recheck ownership."),
+            ("arithmetic", "Loss is NaN.", "Compare numeric precision."),
+            ("disk", "Scratch disk full.", "Remove cached artifacts."),
+            ("library", "Undefined symbol in cuBLAS.", "Use a supported toolkit."),
+        )
+        cases = {
+            "memory": "After warmup the graphics card has no remaining room for tensors, "
+                      "although this experiment finished on our previous machine.",
+            "input": "Every time I restart, one worker cannot see the mounted input directory "
+                     "while everyone else carries on.",
+            "arithmetic": "The graph looks fine at first but the cost function goes off the scale "
+                          "once we switch to the new settings.",
+            "disk": "The staging area is filling up partway through my experiment, and the next "
+                    "copy will not land anywhere.",
+            "library": "I updated one package this morning; now the dynamic linker cannot load "
+                       "the extension it used to read without warnings.",
+        }
+        for expected_id, query in cases.items():
+            with self.subTest(expected_id=expected_id):
+                hits = index.search(query, k=1)
+                self.assertEqual([hit["id"] for hit in hits], [expected_id])
+
+    def test_longer_question_needs_more_than_one_ordinary_word(self):
+        index = self.index(("a", "Quota warning on import.", "Adjust the integration."))
+        self.assertEqual(index.search("quota tuition"), [])
+        self.assertEqual([hit["id"] for hit in index.search("quota")], ["a"])
+
+    def test_quoted_routine_line_is_removed_without_hiding_real_failure(self):
+        index = self.index(
+            ("scheduler", "Scheduler capacity exhausted.", "Inspect node allocation."),
+            ("a", "Queue blocked.", "Release the lock."),
+        )
+        routine = "I copied “INFO scheduler: job ref-11 placed on node n-2”"
+        self.assertEqual(index.search(routine), [])
+        self.assertEqual(
+            [hit["id"] for hit in index.search(f"{routine}; a separate notice says queue blocked")],
+            ["a"],
+        )
+
     def test_shared_fix_transfers_bounded_evidence(self):
         rows = (
             ("b", "Ambiguous grammar.", "Update the parser."),
