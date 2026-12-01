@@ -219,7 +219,7 @@ git clone --bare --single-branch --no-tags --branch "$(git branch --show-current
 
 The bundle is at `$export_dir/assessment.git/submission.bundle`. Clone it into a fresh directory and follow the verification and startup commands above. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
 
-The verification used a fresh bundle clone. All 44 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the new shared overhead fields and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
+The final verification used a fresh bundle clone. All 47 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the shared overhead fields, the observed node view, and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
 
 ## Timing and tools
 
@@ -242,3 +242,7 @@ OpenAI Codex implemented the broker, replay, retrieval, and tests, reviewed fail
 After the original packaging check and a second audit, the recorded total through 13:11:38 IST was 53m 43s. I charge the entire 7m 43s between that audit and the start of the requested revision toward the cap, since the intervening review and experiments were within that observed interval and their active time was not measured separately.
 
 The revision ran from 13:19:21 to 13:33:37 IST, **14m 16s** through substantive clone verification. Charging the full review interval gives a cumulative upper bound of **1h 15m 42s** at that point. Codex implemented the three changes and added tests, and two separate Codex agents authored the additional probe inputs after their respective freezes. I regenerated and checked the bundle after adding this timing entry.
+
+### Final quality audit
+
+The last audit ran from 13:40:25 to 13:47:04 IST, **6m 39s** through substantive clone verification. I charge the complete interval after the previous packaging check at 13:34:34 IST toward the cap, giving a cumulative upper bound of **1h 29m 9s** through this verification. Codex compared the candidate with the brief, reproduced and fixed the HTTP node reporting issue, added the restart and raw-log checks, and reran the verification commands. I regenerated and checked the bundle after adding this entry.
