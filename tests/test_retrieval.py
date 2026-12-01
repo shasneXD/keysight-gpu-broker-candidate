@@ -1,0 +1,96 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from broker.retrieval import FailureIndex
+
+
+class RetrievalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "failures.jsonl"
+
+    def index(self, *records, mode="normalized"):
+        self.path.write_text(
+            "".join(json.dumps({
+                "id": failure_id, "team": "test", "log": log, "resolution": resolution,
+            }) + "\n" for failure_id, log, resolution in records),
+            encoding="utf-8",
+        )
+        return FailureIndex.from_jsonl(self.path, mode=mode)
+
+    def test_raw_log_preserves_fields_and_unknown_fix(self):
+        log = "INFO epoch 19 started\nAllocator reports out of memory."
+        index = self.index(
+            ("b", "Timeout contacting a vendor.", "Restart the client."),
+            ("a", log, "  "),
+        )
+
+        hit, = index.search(log)
+        self.assertEqual(
+            {key: hit[key] for key in ("id", "team", "log", "resolution")},
+            {"id": "a", "team": "test", "log": log, "resolution": None},
+        )
+        self.assertGreater(hit["score"], 0.9)
+
+    def test_normalized_mode_resolves_abbreviation(self):
+        rows = (
+            ("a", "Allocator reports out of memory.", ""),
+            ("b", "Sensor disconnected.", "Reconnect the sensor."),
+        )
+        self.assertEqual(self.index(*rows, mode="baseline").search("OOM"), [])
+        self.assertEqual([hit["id"] for hit in self.index(*rows).search("OOM")], ["a"])
+
+    def test_diagnostic_concepts_match_different_wordings(self):
+        index = self.index(
+            ("arithmetic", "Gradient monitor observed NaN.", "Inspect optimizer settings."),
+            ("input", "Input check rejected a read.", "Repair dataset permissions."),
+            ("registry", "Registry login rejected.", "Refresh the pull secret."),
+        )
+        queries = {
+            "arithmetic": "optimizer arithmetic returned infinite values",
+            "input": "unable to open the input parquet",
+            "registry": "cannot fetch the container image",
+        }
+        for expected_id, query in queries.items():
+            with self.subTest(expected_id=expected_id):
+                self.assertEqual(index.search(query, k=1)[0]["id"], expected_id)
+
+    def test_shared_fix_transfers_bounded_evidence(self):
+        rows = (
+            ("b", "Ambiguous grammar.", "Update the parser."),
+            ("a", "Unexpected cardinality.", "Update the parser."),
+            ("c", "Unexpected tab.", ""),
+        )
+        enhanced = self.index(*rows).search("cardinality")
+        self.assertEqual([hit["id"] for hit in enhanced], ["a", "b"])
+        self.assertGreater(enhanced[0]["score"], enhanced[1]["score"])
+        baseline = self.index(*rows, mode="baseline").search("cardinality")
+        self.assertEqual([hit["id"] for hit in baseline], ["a"])
+
+    def test_no_match_with_unrelated_or_routine_text(self):
+        index = self.index(("a", "INFO epoch 4 started\nSchema violation.", ""))
+        for text in ("", "Do you offer parking vouchers?", "INFO epoch 5 started", "job error"):
+            with self.subTest(text=text):
+                self.assertEqual(index.search(text), [])
+
+    def test_tied_scores_use_id_and_respect_limit(self):
+        index = self.index(("z", "Queue blocked.", ""), ("a", "Queue blocked.", None))
+        self.assertEqual([hit["id"] for hit in index.search("queue", k=1)], ["a"])
+        self.assertEqual([hit["id"] for hit in index.search("queue")], ["a", "z"])
+
+    def test_invalid_input(self):
+        index = self.index(("a", "A sensor disconnected.", ""))
+        for limit in (0, 21, 1.5, True):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                index.search("sensor", k=limit)
+        with self.assertRaises(ValueError):
+            index.search(None)
+        with self.assertRaisesRegex(ValueError, "Duplicate ID"):
+            self.index(("a", "An error.", ""), ("a", "Another error.", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

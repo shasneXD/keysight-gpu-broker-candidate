@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from broker.api import BrokerHTTPServer
 from broker.core import Broker
 from broker.provider import FakeProvider
+from broker.retrieval import FailureIndex
 
 
 class BrokerHTTPTests(unittest.TestCase):
@@ -24,7 +25,19 @@ class BrokerHTTPTests(unittest.TestCase):
                 boot_failure_probability=0,
             ),
         )
-        server = BrokerHTTPServer(("127.0.0.1", 0), broker)
+        self.unknown_log = "Panadapter sampling oscillator lost synchronization."
+        corpus = Path(directory.name) / "failures.jsonl"
+        rows = [
+            {
+                "id": "recorded",
+                "team": "nlp",
+                "log": "Rate limiter blocked an upstream media request.",
+                "resolution": "Raise the media request quota.",
+            },
+            {"id": "unknown", "team": "vision", "log": self.unknown_log, "resolution": ""},
+        ]
+        corpus.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        server = BrokerHTTPServer(("127.0.0.1", 0), broker, FailureIndex.from_jsonl(corpus))
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
@@ -95,6 +108,24 @@ class BrokerHTTPTests(unittest.TestCase):
         self.assertEqual(finished["status"], "failed")
         self.assertEqual(finished["ended_at"], 241)
         self.assertEqual(self.request("POST", f"/jobs/{other['id']}/cancel")[0], 409)
+
+    def test_retrieve_accepts_questions_and_logs_and_preserves_missing_fixes(self):
+        status, payload = self.request("POST", "/retrieve", {"query": "upstream rate limiter", "k": 1})
+        self.assertEqual(status, 200)
+        hit, = payload["results"]
+        self.assertEqual(hit["id"], "recorded")
+        self.assertEqual(hit["resolution"], "Raise the media request quota.")
+
+        status, payload = self.request("POST", "/retrieve", {"query": self.unknown_log})
+        self.assertEqual(status, 200)
+        hit, = payload["results"]
+        self.assertEqual(hit["log"], self.unknown_log)
+        self.assertIsNone(hit["resolution"])
+        self.assertEqual(
+            self.request("POST", "/retrieve", {"query": "Could you reserve a table for lunch?"}),
+            (200, {"results": []}),
+        )
+        self.assertEqual(self.request("POST", "/retrieve", {"query": "rate limiter", "k": True})[0], 400)
 
 
 if __name__ == "__main__":

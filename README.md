@@ -36,6 +36,7 @@ The example uses a fresh database. Use the returned job ID when sharing or reusi
 | `GET /cost?start=SECONDS&end=SECONDS` | Returns per-team GPU-hours and charge, provider spend and its breakdown, and shared overhead for the requested window. |
 | `GET /clock` | Returns the current simulated second as `now`. |
 | `POST /clock/advance` | Advances to absolute simulated second `to` from the JSON body and returns the clock. |
+| `POST /retrieve` | Accepts a raw failure log or a question as JSON `query` and optional integer `k` (1–20, default 5). Returns ranked historical failures with `id`, `team`, `log`, `resolution`, and `score`. |
 
 Success responses use HTTP 200. Invalid requests return 400, unknown jobs or routes return 404, and an idempotency conflict or invalid job transition returns 409.
 
@@ -74,3 +75,23 @@ Waits are seconds from submission to start, including failed and cancelled jobs 
 | vision | 264 | 2,760 / 7,739 / 8,135 | 2,521 / 7,647 / 8,065 |
 
 The default 5-minute policy cost **$3,059.77**. The 15-minute policy cost **$3,184.81**, an extra **$125.04 (4.09%)**. Keeping nodes warm reduced the number of terminated nodes from 132 to 108 and improved some waits, especially the NLP p99. Platform and speech p95 waits rose, and vision p95 improved by only 92 seconds. I kept the 5-minute default for this workload because the extra spend bought mixed latency gains. Both replays use seed 0. Capacity outages depend on simulated time, while individual boots depend on launch attempt, so a change in launches can change which jobs encounter a given boot delay.
+
+## Failure-log retrieval
+
+```sh
+curl -fsS http://127.0.0.1:8000/retrieve \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"CUDA allocator ran out of GPU memory","k":3}'
+python3 -B -m broker.evaluate --mode both
+```
+
+The API builds a local index from the supplied 59-log corpus. It returns the recorded resolution verbatim when present, JSON `null` when the record has no resolution, and an empty list when a query has too little direct evidence. Scores order results and should be read as similarities.
+
+The baseline uses word TF-IDF cosine over each log and resolution. The default mode filters repetitive diagnostic boilerplate and doubles the lexical weight of concept tags generated from recognized technical synonyms and phrases. Unknown query words carry unit IDF to temper incidental matches. The strongest direct cosine must reach 0.22. An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. It keeps results above 35% of the strongest direct match. This lets different error messages surface together when their recorded fix agrees. It can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
+
+The supplied queries were development data with labels read by the evaluator. Each precision denominator stays fixed at `k`, including when fewer results come back. Macro precision averages the 18 answerable queries. The six no-match queries are counted separately.
+
+| Configuration | Macro precision@3 | Macro precision@5 | Correctly empty |
+|---|---:|---:|---:|
+| Word TF-IDF baseline | 0.8148 | 0.7889 | 2 / 6 |
+| Normalized lexical index | 1.0000 | 0.9778 | 6 / 6 |

@@ -5,13 +5,16 @@ import json
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .billing import cost_report
 from .core import Broker, IdempotencyConflict, JobStateConflict
+from .retrieval import FailureIndex
 
 
 MAX_REQUEST_BYTES = 1024 * 1024
+DEFAULT_CORPUS = Path(__file__).resolve().parents[1] / "data" / "01b_failure_logs.jsonl"
 
 
 class RequestError(ValueError):
@@ -21,8 +24,9 @@ class RequestError(ValueError):
 
 
 class BrokerHTTPServer(ThreadingHTTPServer):
-    def __init__(self, address: tuple[str, int], broker: Broker):
+    def __init__(self, address: tuple[str, int], broker: Broker, failure_index: FailureIndex):
         self.broker = broker
+        self.failure_index = failure_index
         super().__init__(address, BrokerHandler)
 
 
@@ -75,6 +79,9 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 body = self._read_json(required={"to"})
                 broker.advance_to(body["to"])
                 return {"now": broker.now}
+            if url.path == "/retrieve":
+                body = self._read_json(required={"query"}, optional={"k"})
+                return {"results": self.server.failure_index.search(**body)}
 
         parts = url.path.split("/")
         if len(parts) >= 3 and parts[1] == "jobs" and parts[2]:
@@ -125,12 +132,17 @@ def main() -> None:
     parser.add_argument("--db", default="broker.sqlite3", help="Path to the SQLite state file")
     parser.add_argument("--idle-seconds", type=int, help="Idle timeout for a new state file")
     parser.add_argument("--start-at", type=int, help="Simulated start second for a new state file")
+    parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Failure log JSONL to index")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    broker = Broker(args.db, idle_seconds=args.idle_seconds, start_at=args.start_at)
-    with BrokerHTTPServer((args.host, args.port), broker) as server:
+    try:
+        failure_index = FailureIndex.from_jsonl(args.corpus, mode="normalized")
+        broker = Broker(args.db, idle_seconds=args.idle_seconds, start_at=args.start_at)
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: {error}\n")
+    with BrokerHTTPServer((args.host, args.port), broker, failure_index) as server:
         host, port = server.server_address
         print(f"Broker listening on http://{host}:{port}", flush=True)
         try:
