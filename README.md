@@ -152,6 +152,16 @@ The final ranker was frozen at `eeb3680` before a third separate agent wrote the
 
 One paraphrase ranked a distractor in its top three. Ambiguous results can favor one plausible explanation, so diagnosis still depends on the details available to the operator. The measurements cover the supplied labels and locally authored probes.
 
+### First check of ambiguity alternatives
+
+After freezing the optional API alternatives at `75ee982`, a separate agent authored 16 new probes using only the corpus. The flat rankings on the supplied and earlier final sets matched their previous reports.
+
+```sh
+python3 -B -m broker.probes --check-ambiguity --probes data/ambiguity_retrieval_probes.jsonl
+```
+
+The first ambiguity check returned both relevant groups for **2 of 4** mixed-signal queries. It returned one relevant group alongside an unrelated alternative in one case and offered no alternatives in the fourth. The three underspecified questions, four paraphrases, and five irrelevant questions produced no ambiguity flags. Three of the four paraphrases had a relevant ranked result, with macro precision **0.7500** at @3 and @5. The five irrelevant questions returned empty.
+
 ## Scope and next steps
 
 The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would add queue aging and check its effect on vision's tail wait and on high-priority service. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
