@@ -113,3 +113,35 @@ The initial configuration was frozen at `d3ef362` before a separate AI agent aut
 | Irrelevant | 3 of 5 correctly empty. A library-card question and a question about routine log lines returned failures. |
 
 The long paraphrases exposed a vocabulary gap, and the routine-line question exposed a weakness when a user quotes log lines inside prose. These results motivated a second development pass. They are retained as evidence for this first configuration.
+
+### Second independent probe run
+
+```sh
+python3 -B -m broker.probes --probes data/revised_retrieval_probes.jsonl
+```
+
+The revised configuration was frozen at `c46eda5` before a different agent authored this set from the corpus. The second freeze maintained the same scores on the supplied set.
+
+| Probe kind | Observed result for the second freeze |
+|---|---|
+| Natural paraphrase | 0 of 6 with a relevant hit. Precision@3 and @5 both 0.0000. |
+| Ambiguous | All 4 queries abstained. |
+| Irrelevant | All 5 queries correctly returned no hits. |
+
+The second freeze reduced incidental matches on its independent set. Its results still showed a gap on conversational descriptions of the right failure.
+
+## Scope and next steps
+
+The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would add queue aging and check its effect on vision's tail wait and on high-priority service. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
+
+## Private handoff
+
+From the repository root after committing the intended changes, run these commands.
+
+```sh
+git bundle create submission.bundle --all
+git bundle verify submission.bundle
+git bundle list-heads submission.bundle
+```
+
+Clone the bundle into a fresh directory and follow the startup, test, replay, and evaluation commands above. The bundle includes the full candidate history and the local branch `codex/keysight-gpu-broker`. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
