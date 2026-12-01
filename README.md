@@ -195,7 +195,7 @@ git bundle list-heads submission.bundle
 
 Clone the bundle into a fresh directory and follow the startup, test, replay, and evaluation commands above. The bundle includes the full candidate history and the local branch `codex/keysight-gpu-broker`. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
 
-The verification used a fresh bundle clone. All 35 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. The replay, supplied evaluation, final independent probes, and documented API startup and restart all ran successfully from that clone. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
+The verification used a fresh bundle clone. All 44 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the new shared overhead fields and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
 
 ## Timing and tools
 
@@ -209,6 +209,12 @@ Work took place on December 1, 2026. Times below are IST (UTC+05:30).
 | Implementation resumed through clean-clone verification | 12:41:16 to 13:07:54 | 26m 38s |
 | Total through clean-clone verification, including AI | | **51m 48s** |
 
-I recorded the work intervals and excluded time waiting for the continuation message. Implementation and substantive verification finished at 13:07:54 IST. I regenerated and checked the bundle after adding this timing entry.
+I recorded the work intervals and excluded time waiting for the continuation message. The original implementation and substantive verification finished at 13:07:54 IST. Commit `3cf1c34` records that original handoff.
 
 OpenAI Codex implemented the broker, replay, retrieval, and tests, reviewed failures, and drafted the documentation. Separate Codex agents authored probe sets from the supplied corpus after each ranker freeze. I used Python's standard library to read the inputs, run the simulator and evaluation, and exercise the HTTP service. Git recorded the incremental work and produced and checked the delivery bundle.
+
+### Follow-up revision
+
+After the original packaging check and a second audit, the recorded total through 13:11:38 IST was 53m 43s. I charge the entire 7m 43s between that audit and the start of the requested revision toward the cap, since the intervening review and experiments were within that observed interval and their active time was not measured separately.
+
+The revision ran from 13:19:21 to 13:33:37 IST, **14m 16s** through substantive clone verification. Charging the full review interval gives a cumulative upper bound of **1h 15m 42s** at that point. Codex implemented the three changes and added tests, and two separate Codex agents authored the additional probe inputs after their respective freezes. I regenerated and checked the bundle after adding this timing entry.
