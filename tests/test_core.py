@@ -268,6 +268,52 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual({job.started_at for job in running}, {540})
         self.assertEqual([job.id for job in broker.list_queue()], [team_a[-1].id])
 
+    def test_one_job_restart_mid_run_preserves_events_and_bill(self):
+        provider = FakeProvider(
+            boot_delay_seconds=240,
+            capacity_outage_probability=0,
+            boot_failure_probability=0,
+        )
+        reference = Broker(self.database, provider=provider, idle_seconds=59)
+        restart_path = self.database.with_name("mid-run-restart.sqlite3")
+        interrupted = Broker(restart_path, provider=provider, idle_seconds=59)
+        uninterrupted_job = self.submit(reference, "one-job", gpus=2, duration=60)
+        submitted = self.submit(interrupted, "one-job", gpus=2, duration=60)
+        self.assertEqual(submitted.id, uninterrupted_job.id)
+
+        interrupted.advance_to(270)
+        running = interrupted.get(submitted.id)
+        (node,) = interrupted.list_nodes()
+        self.assertEqual((running.status, running.started_at, running.due_at), ("running", 240, 300))
+        self.assertEqual(running.node_id, node.id)
+        before_restart = interrupted.snapshot()
+        del interrupted
+
+        resumed = Broker(restart_path)
+        self.assertEqual(resumed.snapshot(), before_restart)
+        retry = self.submit(resumed, "one-job", gpus=2, duration=60)
+        self.assertEqual(retry.id, submitted.id)
+        self.assertEqual(resumed.snapshot(), before_restart)
+
+        reference.advance_to(360)
+        resumed.advance_to(360)
+        self.assertEqual(resumed.snapshot(), reference.snapshot())
+        (finished,) = resumed.list_jobs()
+        (terminated,) = resumed.list_nodes()
+        self.assertEqual((finished.id, finished.status, finished.ended_at), (submitted.id, "succeeded", 300))
+        self.assertEqual(finished.node_id, terminated.id)
+        self.assertEqual((terminated.id, terminated.node_type, terminated.ended_at), (node.id, "gpu-m", 360))
+
+        bill = cost_report(resumed, start=0, end=360)
+        self.assertEqual(bill, cost_report(reference, start=0, end=360))
+        self.assertAlmostEqual(bill["provider_cost"], 0.75)
+        self.assertAlmostEqual(bill["teams"]["vision"]["gpu_hours"], 2 * 60 / 3600)
+        self.assertAlmostEqual(bill["teams"]["vision"]["cost"], 0.0375)
+        self.assertAlmostEqual(bill["shared_overhead_cost"], 0.7125)
+        for start, end in ((0, 300), (300, 360)):
+            with self.subTest(start=start, end=end):
+                self.assertAlmostEqual(cost_report(resumed, start=start, end=end)["provider_cost"], 0.375)
+
     def test_clock_partitions_and_restarts_preserve_workload_and_bill(self):
         provider = FakeProvider(
             boot_delay_seconds=240,
