@@ -2,12 +2,30 @@
 
 A local HTTP service and deterministic simulator for the fictional Northwind Labs GPU pool. It uses Python 3.10+ and the standard library.
 
-## Run it locally
+## Verify from a clean checkout
 
-From the repository root, run the tests and start the API.
+For a bundle handoff, start with `git clone /path/to/submission.bundle reviewer-run`. Run these commands from the checkout root.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
+python3 -B -m broker.replay data/01a_trace.csv
+python3 -B -m broker.evaluate --mode both
+python3 -B -m broker.probes --probes data/final_retrieval_probes.jsonl
+python3 -B -m broker.probes --check-ambiguity --probes data/final_ambiguity_probes.jsonl
+```
+
+| Area | What to look for |
+|---|---|
+| [Broker and HTTP](#scheduling-and-persistence) | Tests cover duplicate submission, failure recovery, GPU placement and the cap, cancellation, per-placement fairness, and identical billing and state when clock advances are split across restarts. |
+| [Billing and trace replay](#trace-replay) | 492 valid jobs and two rejected rows, with wait percentiles per team. Provider spend is $3,059.77 with 5-minute idle and $3,184.81 with 15-minute idle. |
+| [Supplied retrieval evaluation](#failure-log-retrieval) | Precision@3 and @5 are both 1.0000 on the 18 answerable development queries. All six supplied no-match queries return empty. A raw-input check covers all 59 corpus records and the three unknown resolutions. |
+| [Independent retrieval checks](#final-check-of-ambiguity-alternatives) | The full response covers both plausible causes in 4 of 7 fresh ambiguous cases. The ranked results alone cover both in 2 of 7. |
+
+## Run it locally
+
+Start the API from the checkout root.
+
+```sh
 python3 -m broker.api --db broker.sqlite3
 ```
 
@@ -32,7 +50,7 @@ The example uses a fresh database. Use the returned job ID when sharing or reusi
 | `POST /jobs/{id}/cancel` | Cancels a queued or running job and returns it. Repeating a successful cancellation returns the same job. |
 | `POST /jobs/{id}/complete` | Completes a running job with JSON containing optional `outcome` (`succeeded` by default or `failed`). |
 | `GET /queue` | Returns queued jobs in current scheduling order. |
-| `GET /nodes` | Returns all nodes, including previously failed and terminated nodes. |
+| `GET /nodes` | Returns observed node state with ID, node type, status, launch time, idle-since time, and end time. A boot failure becomes visible at its simulated provider report time. |
 | `GET /cost?start=SECONDS&end=SECONDS` | Returns per-team GPU-hours and charge, provider spend and its breakdown, and shared overhead split by source for the requested window. |
 | `GET /clock` | Returns the current simulated second as `now`. |
 | `POST /clock/advance` | Advances to absolute simulated second `to` from the JSON body and returns the clock. |
@@ -185,15 +203,21 @@ The implementation keeps the simulator and retriever self-contained. Interruptib
 
 ## Private handoff
 
-From the repository root after committing the intended changes, run these commands.
+From the repository root, stage an export with the current branch and its full history. The export keeps the bundle refs limited to that branch and `HEAD`.
 
 ```sh
-git bundle create submission.bundle --all
-git bundle verify submission.bundle
-git bundle list-heads submission.bundle
+export_dir=$(mktemp -d)
+git clone --bare --single-branch --no-tags --branch "$(git branch --show-current)" \
+  "$(pwd)" "$export_dir/assessment.git"
+(
+  cd "$export_dir/assessment.git"
+  git bundle create submission.bundle --all
+  git bundle verify submission.bundle
+  git bundle list-heads submission.bundle
+)
 ```
 
-Clone the bundle into a fresh directory and follow the startup, test, replay, and evaluation commands above. The bundle includes the full candidate history and the local branch `codex/keysight-gpu-broker`. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
+The bundle is at `$export_dir/assessment.git/submission.bundle`. Clone it into a fresh directory and follow the verification and startup commands above. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
 
 The verification used a fresh bundle clone. All 44 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the new shared overhead fields and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
 
