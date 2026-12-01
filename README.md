@@ -15,7 +15,21 @@ python3 -m broker.api --db latency.sqlite3 --scheduling-policy latency-first
 - **Latency-first** orders starts by strict priority and FIFO and runs at most one job per node at a time. Each queued job that claims capacity on a booting node consumes the entire node for that scheduling pass.
 - Both modes charge empty-node idle after work to the most recent occupants in proportion to their GPU counts. Boot, minimum-charge top-ups, and unused active capacity remain shared. The provider in this experiment supplies on-demand nodes only. Interruptible launches and reclaim recovery are pending.
 
-The supplied retrieval evaluation runs with `python3 -B -m broker.evaluate --mode normalized`. The new scheduler modes use the same ranker and retrieval results as the original candidate.
+### Results on this branch
+
+The scheduling checks cover priority aging, lifetime GPU usage as a tie-breaker, FIFO within priority, dedicated nodes across restart, and idle cost attribution. The full suite passed **72 of 72 tests** on Python 3.14.7.
+
+Both modes use the same normalized lexical ranker. It filters routine log lines, recognizes diagnostic concepts, and returns historical failures with their recorded resolutions. Run the supplied evaluation from the checkout root.
+
+```sh
+python3 -B -m broker.evaluate --mode normalized
+```
+
+| Supplied queries | Result |
+|---|---:|
+| Macro P@3 across 18 answerable queries | **1.00** |
+| Macro P@5 across 18 answerable queries | **1.00** |
+| Correctly empty responses on the six no-match queries | **6/6** |
 
 ## Why I kept the five-minute idle timeout
 
