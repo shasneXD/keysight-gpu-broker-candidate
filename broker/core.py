@@ -195,6 +195,15 @@ class Broker:
     def list_nodes(self) -> list[Node]:
         return list(self._read().nodes.values())
 
+    def snapshot(self) -> tuple[int, list[Job], list[Node]]:
+        """Read the clock and billable history from the same committed state."""
+        state = self._read()
+        return state.now, list(state.jobs.values()), list(state.nodes.values())
+
+    def next_event_time(self) -> int | None:
+        """Find the next completion, provider event, retry, or idle deadline."""
+        return self._next_event(self._read())
+
     def list_queue(self) -> list[Job]:
         state = self._read()
         return self._ordered_queue(state, _running_gpus_by_team(state))
