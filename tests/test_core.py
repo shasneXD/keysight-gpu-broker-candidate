@@ -268,6 +268,75 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual({job.started_at for job in running}, {540})
         self.assertEqual([job.id for job in broker.list_queue()], [team_a[-1].id])
 
+    def test_queue_sizing_packs_an_unserved_mix_into_one_new_slot(self):
+        broker = self.open_broker(queue_sizing=True, capacity_windows=((241, 400),))
+        for index in range(8):
+            self.submit(broker, f"incumbent-{index}", gpus=1, duration=2_000)
+        broker.advance_to(241)
+
+        queued = [
+            self.submit(broker, "needs-four", gpus=4, duration=100),
+            self.submit(broker, "needs-two-a", gpus=2, duration=200),
+            self.submit(broker, "needs-two-b", gpus=2, duration=300),
+        ]
+        self.assertTrue(all(job.status == "queued" for job in queued))
+        broker.advance_to(421)
+        self.assertEqual(len(broker.list_nodes()), 9)
+        (booting,) = [node for node in broker.list_nodes() if node.status == "booting"]
+        self.assertEqual((booting.node_type, booting.gpus), ("gpu-l", 8))
+
+        reopened = Broker(self.database)
+        reopened.advance_to(661)
+        placed = [reopened.get(job.id) for job in queued]
+        self.assertEqual({job.node_id for job in placed}, {booting.id})
+        self.assertEqual({job.started_at for job in placed}, {661})
+
+    def test_reserved_backfill_accepts_short_estimate_and_protects_wide_job(self):
+        broker = self.open_broker(reserved_backfill=True)
+        primer = self.submit(broker, "primer", gpus=8, duration=60)
+        for index in range(9):
+            self.submit(broker, f"incumbent-{index}", gpus=8, duration=3_000)
+        broker.advance_to(300)
+        blocker = self.submit(broker, "running-four", gpus=4, duration=120)
+        self.assertEqual(blocker.node_id, broker.get(primer.id).node_id)
+
+        broker.advance_to(301)
+        wide = self.submit(broker, "older-wide", gpus=8, duration=600)
+        self.assertEqual(wide.status, "queued")
+        broker.advance_to(302)
+        short = self.submit(broker, "short-backfill", gpus=2, duration=30)
+        uncertain = self.submit(broker, "long-estimate", gpus=2, duration=300, actual_seconds=10)
+        self.assertEqual((short.status, short.node_id), ("running", blocker.node_id))
+        self.assertEqual(uncertain.status, "queued")
+
+        reopened = Broker(self.database)
+        reopened.advance_to(420)
+        self.assertEqual(reopened.get(short.id).ended_at, 332)
+        started = reopened.get(wide.id)
+        self.assertEqual((started.status, started.node_id, started.started_at), ("running", blocker.node_id, 420))
+        self.assertEqual(reopened.get(uncertain.id).status, "queued")
+
+    def test_reserved_wide_slot_blocks_a_younger_foreign_idle_eviction(self):
+        broker = self.open_broker(isolate_teams=True, reserved_backfill=True)
+        incumbent = self.submit(broker, "incumbent", team="wide", gpus=8, duration=60)
+        for index in range(9):
+            self.submit(broker, f"holder-{index}", team="holders", gpus=8, duration=3_000)
+        broker.advance_to(241)
+        older = self.submit(broker, "older-wide", team="wide", gpus=8, duration=600)
+        broker.advance_to(242)
+        younger = self.submit(broker, "younger-small", team="foreign", gpus=1, duration=30)
+
+        self.assertEqual([job.id for job in broker.list_queue()], [younger.id, older.id])
+        self.assertEqual(len(broker.list_nodes()), 10)
+        incumbent_node = broker.get(incumbent.id).node_id
+        broker.advance_to(300)
+
+        dispatched = broker.get(older.id)
+        self.assertEqual((dispatched.status, dispatched.node_id, dispatched.started_at),
+                         ("running", incumbent_node, 300))
+        self.assertEqual(broker.get(younger.id).status, "queued")
+        self.assertEqual(len(broker.list_nodes()), 10)
+
     def test_one_job_restart_mid_run_preserves_events_and_bill(self):
         provider = FakeProvider(
             boot_delay_seconds=240,

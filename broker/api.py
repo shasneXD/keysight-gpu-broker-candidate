@@ -146,6 +146,8 @@ def main() -> None:
     parser.add_argument("--start-at", type=int, help="Simulated start second for a new state file")
     parser.add_argument("--isolate-teams", action="store_true", default=None, help="Use team-owned nodes in a new state file")
     parser.add_argument("--aging-seconds", type=int, help="Seconds per queue-priority promotion in a new state file")
+    parser.add_argument("--queue-sizing", action="store_true", default=None, help="Size new nodes for queued work near the cap")
+    parser.add_argument("--reserved-backfill", action="store_true", default=None, help="Protect a blocked 8-GPU job while backfilling short jobs")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Failure log JSONL to index")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -159,6 +161,8 @@ def main() -> None:
             start_at=args.start_at,
             isolate_teams=args.isolate_teams,
             aging_seconds=args.aging_seconds,
+            queue_sizing=args.queue_sizing,
+            reserved_backfill=args.reserved_backfill,
         )
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
