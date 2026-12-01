@@ -1,3 +1,4 @@
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
@@ -242,6 +243,29 @@ class BrokerCoreTests(unittest.TestCase):
         self.assertEqual(broker.get(short_estimate.id).started_at, 241)
         self.assertEqual(broker.get(long_estimate.id).status, "queued")
         self.assertEqual(broker.get(loaded_normal.id).status, "queued")
+
+    def test_dispatch_rebalances_team_load_after_each_placement(self):
+        broker = self.open_broker(capacity_windows=((241, 600),))
+        incumbent = self.submit(broker, "incumbent", team="incumbent", gpus=4, duration=300)
+        broker.advance_to(241)
+        team_a = [
+            self.submit(broker, f"a-{i}", team="a", gpus=1, duration=60)
+            for i in range(4)
+        ]
+        team_b = self.submit(broker, "b", team="b", gpus=1, duration=120)
+
+        broker.advance_to(539)
+        self.assertEqual(
+            [job.id for job in broker.list_queue()], [job.id for job in [*team_a, team_b]]
+        )
+        self.assertEqual(len(broker.list_nodes()), 1)
+
+        broker.advance_to(540)
+        self.assertEqual(broker.get(incumbent.id).ended_at, 540)
+        running = [job for job in broker.list_jobs() if job.status == "running"]
+        self.assertEqual(Counter(job.team for job in running), {"a": 3, "b": 1})
+        self.assertEqual({job.started_at for job in running}, {540})
+        self.assertEqual([job.id for job in broker.list_queue()], [team_a[-1].id])
 
 
 if __name__ == "__main__":

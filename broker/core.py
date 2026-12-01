@@ -1,7 +1,7 @@
 """Jobs, GPU placement, and deterministic advancement of simulated time."""
 
-from collections import Counter
-from collections.abc import Iterator
+from collections import Counter, deque
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -206,7 +206,7 @@ class Broker:
 
     def list_queue(self) -> list[Job]:
         state = self._read()
-        return self._ordered_queue(state, _running_gpus_by_team(state))
+        return self._ordered_queue(state.jobs.values(), _running_gpus_by_team(state))
 
     def cancel(self, job_id: str) -> Job:
         with self._update() as state:
@@ -289,9 +289,9 @@ class Broker:
             state.nodes[job.node_id].idle_since = state.now
 
     @staticmethod
-    def _ordered_queue(state: _State, running_gpus: Counter[str]) -> list[Job]:
+    def _ordered_queue(jobs: Iterable[Job], running_gpus: Counter[str]) -> list[Job]:
         return sorted(
-            (job for job in state.jobs.values() if job.status == "queued"),
+            (job for job in jobs if job.status == "queued"),
             key=lambda job: (
                 PRIORITY[job.priority],
                 running_gpus[job.team],
@@ -318,7 +318,10 @@ class Broker:
             if job.status == "running":
                 ready[job.node_id] -= job.gpus
 
-        for job in self._ordered_queue(state, _running_gpus_by_team(state)):
+        running_gpus = _running_gpus_by_team(state)
+        pending = deque(self._ordered_queue(state.jobs.values(), running_gpus))
+        while pending:
+            job = pending.popleft()
             node_id = _best_fit(ready, job.gpus)
             if node_id is not None:
                 job.status = "running"
@@ -327,6 +330,8 @@ class Broker:
                 job.due_at = state.now + (job.actual_seconds or job.estimated_seconds)
                 state.nodes[node_id].idle_since = None
                 ready[node_id] -= job.gpus
+                running_gpus[job.team] += job.gpus
+                pending = deque(self._ordered_queue(pending, running_gpus))
                 continue
 
             node_id = _best_fit(booting, job.gpus)
