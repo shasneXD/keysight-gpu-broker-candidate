@@ -102,6 +102,32 @@ Keeping nodes warm reduced the number of terminated nodes from 132 to 108. Visio
 
 In the default replay, unused slots on nodes doing work accounted for **$657.49** of shared overhead. Empty-node idle cost **$66.61**. The first amount is sensitive to placement and packing. The second is sensitive to the idle reaper.
 
+### Controlled scheduling comparison
+
+```sh
+python3 -B -m broker.replay --compare-upgrades data/01a_trace.csv
+```
+
+Every run uses the same 492 valid jobs, retains the same 13 exact repeats, uses the original prices, and reaps after five minutes of idle time. Each policy runs with provider seeds 0, 1, and 2. Isolation and aging are tested independently. Utilization divides job GPU-hours by leased GPU-hours, including boot and idle time.
+
+| Policy | Median provider spend | Median utilization | Median high-priority p95 | Median starts by 10 min |
+|---|---:|---:|---:|---:|
+| Default | $3,059.77 | 73.89% | 449 s | 323 |
+| Team isolation only | $2,878.00 | 79.75% | 977 s | 281 |
+| 30-minute priority aging only | $3,063.54 | 73.80% | 450 s | 321 |
+
+| Policy | Forecast p95 | NLP p95 | Platform p95 | Speech p95 | Vision p95 |
+|---|---:|---:|---:|---:|---:|
+| Default | 379 s | 448 s | 451 s | 1,198 s | 7,720 s |
+| Team isolation only | 1,673 s | 1,418 s | 2,105 s | 1,567 s | 14,932 s |
+| 30-minute priority aging only | 379 s | 448 s | 5,704 s | 1,198 s | 7,576 s |
+
+Isolation assigns a node to one team for its lifetime. At the cap, the simulator can replace a ready, idle node with a fresh node for a waiting team. Replacing the node occurs at the same simulated second, and a rejected launch leaves the idle node available. Isolation increased utilization on this trace and lengthened every team's median p95. Aging promoted older jobs as intended and reduced Vision p95, while Platform p95 rose sharply. Both policies remain opt-in through `--isolate-teams` and `--aging-seconds 1800` when creating an API database.
+
+Each accepted launch records the GPU count, rate, and minimum billable duration. Legacy simulator nodes keep their original fixed rates. With unchanged prices, the default replay matched the earlier broker. A focused test doubles the catalogue rate across a restart and checks that a completed rental still costs $0.75 while an equivalent new rental costs $1.50.
+
+The restart test covers the simulator's atomic state boundary. Recovery after an external provider accepts a launch and loses its acknowledgement needs separate durable intent, quota reservation, and reconciliation by provider token.
+
 ## Failure-log retrieval
 
 ```sh
@@ -225,7 +251,7 @@ git clone --bare --single-branch --no-tags --branch "$(git branch --show-current
 
 The bundle is at `$export_dir/assessment.git/submission.bundle`. Clone it into a fresh directory and follow the verification and startup commands above. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
 
-The final verification used a fresh bundle clone. All 48 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the shared overhead fields, the observed node view, and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
+The final verification used a fresh bundle clone. All 51 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. Both trace policies reproduced their prior waits and spend. The supplied evaluation, independent probe runs, and documented API startup and restart all ran successfully from the clone. The API smoke test exercised the shared overhead fields, the observed node view, and an ambiguity response. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
 
 ## Timing and tools
 
