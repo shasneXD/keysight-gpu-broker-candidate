@@ -70,7 +70,7 @@ Success responses use HTTP 200. Invalid fields return 400, unknown jobs or route
 - At each scheduling event, the queue is sorted by priority, least GPUs currently running for the team, shortest estimated duration, then arrival order. After a job starts, the broker updates that team's running GPU count and reorders the remaining candidates. The broker can backfill jobs that fit when an earlier job is blocked. Running jobs finish or release capacity on cancellation. The policy favors urgent work and gives less-loaded teams a chance within a priority, but sustained higher-priority or shorter work can increase waits for other jobs.
 - The seeded fake provider models 4–8 minute boot delays, 30-minute capacity-outage blocks, and a 3% probability of accepted launches that report failure after 15 minutes. The broker retries rejected launches after 60 simulated seconds. An idle ready node is released once its idle time exceeds the configured threshold, five minutes by default.
 - SQLite serializes each mutation of the clock and domain state in one transaction. Retaining all finished jobs and nodes makes the billing report reproducible after restart. The single snapshot keeps consistency simple for this trace size; its read and write cost grows with history.
-- Jobs can share a node across teams in this synthetic exercise. The service models placement and cost. Actual execution with team data would need an explicit isolation policy.
+- The default can share a node across teams in this synthetic exercise. The optional team-isolation policy assigns a node to one team for its lifetime.
 
 ## Billing
 
@@ -231,7 +231,7 @@ On the same seven fresh ambiguous queries, the top-five ranking covered both pla
 
 ## Scope and next steps
 
-The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would add queue aging and check its effect on vision's tail wait and on high-priority service. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
+The implementation keeps the simulator and retriever self-contained. Interruptible pricing and preemption were the optional cut. The next scheduling experiment would look for ways to protect wait times under team isolation and explore different aging intervals. The next retrieval experiment would expand the independently authored paraphrase set before choosing whether further vocabulary rules are worth maintaining.
 
 ## Private handoff
 
@@ -278,3 +278,7 @@ The revision ran from 13:19:21 to 13:33:37 IST, **14m 16s** through substantive 
 ### Final quality audit
 
 The last audit ran from 13:40:25 to 13:47:04 IST, **6m 39s** through substantive clone verification. I charge the complete interval after the previous packaging check at 13:34:34 IST toward the cap, giving a cumulative upper bound of **1h 29m 9s** through this verification. Codex compared the candidate with the brief, reproduced and fixed the HTTP node reporting issue, added the restart and raw-log checks, and reran the verification commands. I regenerated and checked the bundle after adding this entry.
+
+### Controlled policy upgrade
+
+The upgrade ran from 14:22:34 to 14:27:37 IST, **5m 03s** through clean-clone verification and the comparison against the prior broker. Counting the entire interval since the 13:47:56 packaging checkpoint gives a cumulative upper bound of **2h 09m 42s** at that point. Codex implemented and tested launch-time pricing, isolation, and aging independently of peer code and ran the matched-seed comparison. I regenerated and checked the bundle after recording this entry.
