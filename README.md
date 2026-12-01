@@ -163,3 +163,21 @@ git bundle list-heads submission.bundle
 ```
 
 Clone the bundle into a fresh directory and follow the startup, test, replay, and evaluation commands above. The bundle includes the full candidate history and the local branch `codex/keysight-gpu-broker`. The three recruiter data files are included byte for byte, along with the separately authored probe inputs.
+
+The verification used a fresh bundle clone. All 35 tests passed on Python 3.12.16 and 3.14.7, and the source parsed with Python 3.10 syntax rules. The replay, supplied evaluation, final independent probes, and documented API startup and restart all ran successfully from that clone. The bundle's two advertised refs are the candidate branch and `HEAD` at the same commit. Git history and the final tree contain only the assessment code, tests, documentation, and synthetic inputs.
+
+## Timing and tools
+
+Work took place on December 1, 2026. Times below are IST (UTC+05:30).
+
+| Work | Time | Active duration |
+|---|---|---:|
+| Understanding the brief before the preflight | Candidate-reported duration | 20m |
+| AI-assisted preflight | 12:21:48 to 12:23:07 | 1m 19s |
+| Implementation and core verification | 12:32:58 to 12:36:49 | 3m 51s |
+| Implementation resumed through clean-clone verification | 12:41:16 to 13:07:54 | 26m 38s |
+| Total through clean-clone verification, including AI | | **51m 48s** |
+
+I recorded the work intervals and excluded time waiting for the continuation message. Implementation and substantive verification finished at 13:07:54 IST. I regenerated and checked the bundle after adding this timing entry.
+
+OpenAI Codex implemented the broker, replay, retrieval, and tests, reviewed failures, and drafted the documentation. Separate Codex agents authored probe sets from the supplied corpus after each ranker freeze. I used Python's standard library to read the inputs, run the simulator and evaluation, and exercise the HTTP service. Git recorded the incremental work and produced and checked the delivery bundle.
