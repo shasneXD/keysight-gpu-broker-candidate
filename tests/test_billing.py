@@ -102,6 +102,20 @@ class BillingTests(unittest.TestCase):
         team_cost = sum(team["cost"] for team in report["teams"].values())
         self.assertAlmostEqual(report["shared_overhead_cost"], report["provider_cost"] - team_cost)
 
+    def test_empty_node_idle_charged_to_last_occupants_by_gpu_count(self):
+        broker = self.open_broker()
+        self.submit(broker, "two", team="vision", gpus=2)
+        self.submit(broker, "one", team="speech")
+        broker.advance_to(310)
+
+        report = cost_report(broker, start=305, end=310, idle_to_last_occupants=True)
+        idle = 4.50 * 5 / 3_600
+        self.assertAlmostEqual(report["provider_cost"], idle)
+        self.assertAlmostEqual(report["teams"]["vision"]["cost"], idle * 2 / 3)
+        self.assertAlmostEqual(report["teams"]["speech"]["cost"], idle / 3)
+        self.assertEqual(report["teams"]["vision"]["gpu_hours"], 0)
+        self.assertEqual(report["shared_overhead_cost"], 0)
+
     def test_overhead_separates_unused_active_capacity_and_empty_node_idle(self):
         broker = self.open_broker()
         self.submit(broker, "half-full", gpus=2)

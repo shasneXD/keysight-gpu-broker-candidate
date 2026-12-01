@@ -79,6 +79,7 @@ class _State:
     now: int
     idle_seconds: int
     provider: dict
+    scheduling_policy: str = "existing"
     isolate_teams: bool = False
     aging_seconds: int | None = None
     queue_sizing: bool = False
@@ -95,6 +96,7 @@ class _State:
             now=record["now"],
             idle_seconds=record["idle_seconds"],
             provider=record["provider"],
+            scheduling_policy=record.get("scheduling_policy", "existing"),
             isolate_teams=record.get("isolate_teams", False),
             aging_seconds=record.get("aging_seconds"),
             queue_sizing=record.get("queue_sizing", False),
@@ -126,6 +128,7 @@ class Broker:
         aging_seconds: int | None = None,
         queue_sizing: bool | None = None,
         reserved_backfill: bool | None = None,
+        scheduling_policy: str | None = None,
     ):
         initial_time = 0 if start_at is None else start_at
         idle = DEFAULT_IDLE_SECONDS if idle_seconds is None else idle_seconds
@@ -141,9 +144,12 @@ class Broker:
                 raise ValueError(f"{name} must be a boolean")
         if aging_seconds is not None and (type(aging_seconds) is not int or aging_seconds <= 0):
             raise ValueError("aging_seconds must be a positive integer")
+        if scheduling_policy is not None and scheduling_policy not in ("existing", "balanced", "latency-first"):
+            raise ValueError("scheduling_policy must be existing, balanced, or latency-first")
         initial = _State(
             initial_time, idle, asdict(provider or FakeProvider()),
             aging_seconds=aging_seconds,
+            scheduling_policy=scheduling_policy or "existing",
             **{name: bool(flag) for name, flag in flags.items()},
         )
         self._store = StateStore(db_path, asdict(initial))
@@ -159,6 +165,8 @@ class Broker:
                 raise ValueError(f"{name} differs from the stored configuration")
         if aging_seconds is not None and aging_seconds != state.aging_seconds:
             raise ValueError("Queue aging interval differs from the stored configuration")
+        if scheduling_policy is not None and scheduling_policy != state.scheduling_policy:
+            raise ValueError("Scheduling policy differs from the stored configuration")
 
     def _read(self) -> _State:
         return _State.from_record(self._store.read())
@@ -177,6 +185,10 @@ class Broker:
     @property
     def idle_seconds(self) -> int:
         return self._read().idle_seconds
+
+    @property
+    def scheduling_policy(self) -> str:
+        return self._read().scheduling_policy
 
     def submit(
         self,
@@ -342,6 +354,23 @@ class Broker:
     def _ordered_queue(
         state: _State, jobs: Iterable[Job], running_gpus: Counter[str]
     ) -> list[Job]:
+        queued = [job for job in jobs if job.status == "queued"]
+        if state.scheduling_policy == "latency-first":
+            return sorted(queued, key=lambda job: (PRIORITY[job.priority], job.submitted_at, job.id))
+        if state.scheduling_policy == "balanced":
+            occupied = Counter()
+            for job in state.jobs.values():
+                if job.started_at is not None:
+                    end = state.now if job.ended_at is None else job.ended_at
+                    occupied[job.team] += job.gpus * (end - job.started_at)
+            return sorted(
+                queued,
+                key=lambda job: (
+                    7_200 * PRIORITY[job.priority] - (state.now - job.submitted_at),
+                    occupied[job.team], job.submitted_at, job.id,
+                ),
+            )
+
         def ordering(job: Job) -> tuple[int, int, int, int, int, str]:
             priority = _effective_priority(state, job)
             if priority < PRIORITY[job.priority]:
@@ -351,7 +380,7 @@ class Broker:
                 job.estimated_seconds, job.submitted_at, job.id,
             )
 
-        return sorted((job for job in jobs if job.status == "queued"), key=ordering)
+        return sorted(queued, key=ordering)
 
     @staticmethod
     def _reservation_for(state: _State, ready: dict[str, int], job: Job) -> SlotReservation | None:
@@ -378,6 +407,8 @@ class Broker:
 
     def _schedule(self, state: _State) -> None:
         """Pack ready nodes and reserve booting capacity before launching more."""
+        latency_first = state.scheduling_policy == "latency-first"
+        reserve_backfill = state.reserved_backfill and not latency_first
         ready: dict[str, int] = {}
         booting: dict[str, int] = {}
         live_count = 0
@@ -391,7 +422,10 @@ class Broker:
                 booting[node.id] = node.gpus
         for job in state.jobs.values():
             if job.status == "running":
-                ready[job.node_id] -= job.gpus
+                if latency_first:
+                    ready.pop(job.node_id, None)
+                else:
+                    ready[job.node_id] -= job.gpus
 
         def eligible_for_team(node_id: str, team: str) -> bool:
             return not state.isolate_teams or state.node_teams.get(node_id) == team
@@ -409,7 +443,7 @@ class Broker:
         pending = deque(self._ordered_queue(state, state.jobs.values(), running_gpus))
         reserved: tuple[Job, SlotReservation] | None = None
         wide_gpus = max(JOB_GPU_COUNTS)
-        if state.reserved_backfill and (live_count == MAX_NODES or state.retry_at is not None):
+        if reserve_backfill and (live_count == MAX_NODES or state.retry_at is not None):
             forecast_booting = booting.copy()
             wide_jobs = sorted(
                 (job for job in pending if job.gpus == wide_gpus),
@@ -437,26 +471,38 @@ class Broker:
                 return forecast
             return None
 
+        may_start = True
         while pending:
             job = pending.popleft()
             protected = protected_for(job)
             node_id = fit(ready, job, protected)
             if node_id is not None:
+                if latency_first and not may_start:
+                    ready.pop(node_id)
+                    continue
                 job.status = "running"
                 job.node_id = node_id
                 job.started_at = state.now
                 job.due_at = state.now + (job.actual_seconds or job.estimated_seconds)
                 state.nodes[node_id].idle_since = None
-                ready[node_id] -= job.gpus
+                if latency_first:
+                    ready.pop(node_id)
+                else:
+                    ready[node_id] -= job.gpus
                 running_gpus[job.team] += job.gpus
                 if reserved is not None and reserved[0] is job:
                     reserved = None
                 pending = deque(self._ordered_queue(state, pending, running_gpus))
                 continue
 
+            if latency_first:
+                may_start = False
             node_id = fit(booting, job)
             if node_id is not None:
-                booting[node_id] -= job.gpus
+                if latency_first:
+                    booting.pop(node_id)
+                else:
+                    booting[node_id] -= job.gpus
                 if reserved is not None and reserved[0] is job:
                     reserved = None
                 continue
@@ -473,7 +519,7 @@ class Broker:
                 )
             if state.retry_at is None and (live_count < MAX_NODES or victim is not None):
                 request_gpus = job.gpus
-                if state.queue_sizing:
+                if state.queue_sizing and not latency_first:
                     request_gpus = choose_launch_capacity(
                         job.gpus,
                         (queued.gpus for queued in pending if not state.isolate_teams or queued.team == job.team),
@@ -498,12 +544,13 @@ class Broker:
                         ready.pop(victim.id)
                     if state.isolate_teams:
                         state.node_teams[node.id] = job.team
-                    booting[node.id] = node.gpus - job.gpus
+                    if not latency_first:
+                        booting[node.id] = node.gpus - job.gpus
                     if reserved is not None and reserved[0] is job:
                         reserved = None
                     continue
 
-            if state.reserved_backfill and reserved is None and job.gpus == wide_gpus:
+            if reserve_backfill and reserved is None and job.gpus == wide_gpus:
                 forecast = self._reservation_for(state, ready, job)
                 if forecast is not None:
                     reserved = job, forecast

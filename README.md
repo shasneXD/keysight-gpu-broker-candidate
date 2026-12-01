@@ -2,6 +2,21 @@
 
 A local HTTP service and deterministic simulator for the fictional Northwind Labs GPU pool. It uses Python 3.10+ and the standard library.
 
+## Experimental scheduling modes
+
+Create a new state file per mode. The chosen mode persists on restart.
+
+```sh
+python3 -m broker.api --db balanced.sqlite3 --scheduling-policy balanced
+python3 -m broker.api --db latency.sqlite3 --scheduling-policy latency-first
+```
+
+- **Balanced** uses shared best-fit placement by default. Queue priority gains half a level per hour of waiting. Lower lifetime team GPU usage and then FIFO break equal scores.
+- **Latency-first** orders starts by strict priority and FIFO and runs at most one job per node at a time. Each queued job that claims capacity on a booting node consumes the entire node for that scheduling pass.
+- Both modes charge empty-node idle after work to the most recent occupants in proportion to their GPU counts. Boot, minimum-charge top-ups, and unused active capacity remain shared. The provider in this experiment supplies on-demand nodes only. Interruptible launches and reclaim recovery are pending.
+
+The supplied retrieval evaluation runs with `python3 -B -m broker.evaluate --mode normalized`. The new scheduler modes use the same ranker and retrieval results as the original candidate.
+
 ## Why I kept the five-minute idle timeout
 
 Extending the idle timeout to 15 minutes raised spend from **$3,059.77** to **$3,184.81**, an extra **$125.04 (4.09%)**. NLP benefited most at the 99th percentile, where its wait fell from **1,365 to 479 seconds**. Speech and Platform p95 waits rose. I kept five minutes because the longer timeout bought mixed wait-time gains at a higher cost.

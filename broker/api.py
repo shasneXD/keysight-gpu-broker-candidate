@@ -77,7 +77,10 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
                 if params.keys() != {"start", "end"} or any(len(values) != 1 for values in params.values()):
                     raise ValueError("Supply one start and one end query parameter")
-                return cost_report(broker, start=int(params["start"][0]), end=int(params["end"][0]))
+                return cost_report(
+                    broker, start=int(params["start"][0]), end=int(params["end"][0]),
+                    idle_to_last_occupants=broker.scheduling_policy != "existing",
+                )
             if url.path == "/clock":
                 return {"now": broker.now}
         elif self.command == "POST":
@@ -148,6 +151,7 @@ def main() -> None:
     parser.add_argument("--aging-seconds", type=int, help="Seconds per queue-priority promotion in a new state file")
     parser.add_argument("--queue-sizing", action="store_true", default=None, help="Size new nodes for queued work near the cap")
     parser.add_argument("--reserved-backfill", action="store_true", default=None, help="Protect a blocked 8-GPU job while backfilling short jobs")
+    parser.add_argument("--scheduling-policy", choices=("existing", "balanced", "latency-first"), help="Queue and placement rules for a new state file")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Failure log JSONL to index")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -163,6 +167,7 @@ def main() -> None:
             aging_seconds=args.aging_seconds,
             queue_sizing=args.queue_sizing,
             reserved_backfill=args.reserved_backfill,
+            scheduling_policy=args.scheduling_policy,
         )
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
