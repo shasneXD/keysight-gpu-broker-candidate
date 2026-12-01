@@ -245,6 +245,12 @@ _CONCEPT_FLOOR = 0.38
 _CONCEPT_SCORE_WEIGHT = 0.25
 _DIAGNOSTIC_CONCEPTS = frozenset(concept for concept, _ in _CUE_RULES)
 _HIGH_CONFIDENCE_TAGS = frozenset(_CONCEPT_PREFIX + concept for concept in _DIAGNOSTIC_CONCEPTS)
+_AMBIGUITY_CLAUSE = re.compile(
+    r"[\n;!?]+|(?<=[a-z0-9])\.\s+|\b(?:and|or|but|versus|vs\.?|alternatively|plus|also|then|while)\b"
+)
+_RULED_OUT = re.compile(r"\b(?:not|no sign of|ruled out|without)\s+(?:(?:the|an?)\s+)?$")
+_AMBIGUITY_MIN_SCORE = 0.40
+_AMBIGUITY_MIN_RATIO = 0.80
 
 
 @dataclass(frozen=True)
@@ -253,6 +259,14 @@ class _Failure:
     team: str
     log: str
     resolution: str | None
+
+
+@dataclass(frozen=True)
+class _Alternative:
+    index: int
+    group: str
+    signal: str
+    score: float
 
 
 def _read_failures(path: str | Path) -> list[_Failure]:
@@ -304,16 +318,20 @@ def _cue_concepts(text: str) -> set[str]:
     return concepts
 
 
+def _clean_log(text: str) -> str:
+    text = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(_ROUTINE_PREFIXES)
+    ).translate(_ASCII_QUOTES)
+    text = _QUOTED_ROUTINE.sub(" ", text)
+    return _SCHEDULER_PLACEMENT.sub(" ", text)
+
+
 def _tokens(text: str, *, normalized: bool) -> Counter:
     text = text.casefold()
     if not normalized:
         return Counter(word for word in _WORD.findall(text) if word not in _STOP_WORDS)
 
-    text = "\n".join(
-        line for line in text.splitlines() if not line.lstrip().startswith(_ROUTINE_PREFIXES)
-    ).translate(_ASCII_QUOTES)
-    text = _QUOTED_ROUTINE.sub(" ", text)
-    text = _SCHEDULER_PLACEMENT.sub(" ", text)
+    text = _clean_log(text)
     words = Counter(word for word in _WORD.findall(text) if word not in _GENERIC_WORDS)
     concepts = {term for term, pattern in _ALIASES if pattern.search(text)}
     # Direct diagnostic language takes precedence over incidental terms in the
@@ -348,6 +366,28 @@ def _evidence_score(terms: set[str], document: dict[str, float], cosine: float) 
     # Keep deliberate one-word keyword lookups, and reject one accidental
     # overlap in a longer question.
     return cosine if len(meaningful) >= min(2, len(terms)) else 0.0
+
+
+def _cosine(query: dict[str, float], document: dict[str, float]) -> float:
+    return min(1.0, math.fsum(weight * document.get(term, 0.0) for term, weight in query.items()))
+
+
+def _ambiguity_tags(clause: str) -> set[str]:
+    aliases = [
+        (term, match)
+        for term, pattern in _ALIASES if term in _DIAGNOSTIC_CONCEPTS
+        for match in pattern.finditer(clause)
+    ]
+    if aliases:
+        return {
+            _CONCEPT_PREFIX + term
+            for term, match in aliases
+            if not _RULED_OUT.search(clause[max(0, match.start() - 24):match.start()])
+        }
+    inferred = _cue_concepts(clause)
+    # An inferred reading can indicate an independent interpretation when
+    # its clause points at one cause, even if another clause has an exact alias.
+    return {_CONCEPT_PREFIX + term for term in inferred} if len(inferred) == 1 else set()
 
 
 class FailureIndex:
@@ -400,11 +440,7 @@ class FailureIndex:
         query_vector = _vector(query_counts, self._idf, unknown_idf=unknown_idf)
         if not query_vector:
             return []
-        scores = [
-            min(1.0, math.fsum(weight * vector.get(term, 0.0)
-                               for term, weight in query_vector.items()))
-            for vector in self._vectors
-        ]
+        scores = [_cosine(query_vector, vector) for vector in self._vectors]
         minimum = 0.0
         if self._normalized:
             scores = [
@@ -421,16 +457,78 @@ class FailureIndex:
             (i for i, score in enumerate(scores) if score > minimum),
             key=lambda i: (-scores[i], self._failures[i].id),
         )
-        return [
-            {
-                "id": self._failures[i].id,
-                "team": self._failures[i].team,
-                "log": self._failures[i].log,
-                "resolution": self._failures[i].resolution,
-                "score": scores[i],
-            }
-            for i in ranked[:k]
-        ]
+        return [self._hit(i, scores[i]) for i in ranked[:k]]
+
+    def retrieve(self, query: str, *, k: int = 5) -> dict:
+        """Return ordinary hits and, when supported, two alternative remedies."""
+        response = {"results": self.search(query, k=k)}
+        if self._normalized:
+            alternatives = self._ambiguity_alternatives(query)
+            if alternatives:
+                response["ambiguity"] = {"alternatives": alternatives}
+        return response
+
+    def _hit(self, index: int, score: float) -> dict:
+        failure = self._failures[index]
+        return {
+            "id": failure.id,
+            "team": failure.team,
+            "log": failure.log,
+            "resolution": failure.resolution,
+            "score": score,
+        }
+
+    def _ambiguity_alternatives(self, query: str) -> list[dict]:
+        # Identical raw observations can support distinct recorded remedies
+        # equally. Their remedies must not influence similarity in this case.
+        exact = query.strip().casefold()
+        exact_groups: dict[str, int] = {}
+        for index, (failure, group) in enumerate(zip(self._failures, self._resolution_groups)):
+            if group and failure.log.strip().casefold() == exact:
+                existing = exact_groups.get(group)
+                if existing is None or failure.id < self._failures[existing].id:
+                    exact_groups[group] = index
+        cleaned = _clean_log(query.casefold())
+        if len(exact_groups) >= 2:
+            meaningful = set(_WORD.findall(cleaned)) - _GENERIC_WORDS - _CONTEXT_WORDS
+            if len({term for term in meaningful if not term.isdecimal()}) >= 2 or _ambiguity_tags(cleaned):
+                matches = sorted(exact_groups.values(), key=lambda i: self._failures[i].id)
+                return [self._hit(index, 1.0) for index in matches[:2]]
+
+        clauses = _AMBIGUITY_CLAUSE.split(cleaned)
+        signals = [(clause, _ambiguity_tags(clause)) for clause in clauses]
+        if len({tag for _, tags in signals for tag in tags if tag in self._idf}) < 2:
+            return []
+
+        candidates = []
+        for clause, tags in signals:
+            if not tags:
+                continue
+            counts = Counter(word for word in _WORD.findall(clause) if word not in _GENERIC_WORDS)
+            counts.update(tags)
+            query_vector = _vector(counts, self._idf, unknown_idf=0.25)
+            for index, (document, group) in enumerate(zip(self._vectors, self._resolution_groups)):
+                shared_tags = tags.intersection(document)
+                if not group or not shared_tags:
+                    continue
+                shared_score = _cosine(query_vector, document)
+                direct = max(shared_score, _CONCEPT_FLOOR + _CONCEPT_SCORE_WEIGHT * shared_score)
+                if direct >= _AMBIGUITY_MIN_SCORE:
+                    candidates.extend(
+                        _Alternative(index, group, signal, direct) for signal in sorted(shared_tags)
+                    )
+
+        # Compare direct representatives before transfer can magnify a group.
+        if not candidates:
+            return []
+        candidates.sort(key=lambda row: (-row.score, self._failures[row.index].id, row.signal))
+        first = candidates[0]
+        for other in candidates[1:]:
+            if other.score < _AMBIGUITY_MIN_RATIO * first.score:
+                break
+            if first.group != other.group and first.signal != other.signal:
+                return [self._hit(item.index, item.score) for item in (first, other)]
+        return []
 
     def _include_related_resolutions(self, scores: list[float]) -> list[float]:
         group_best: dict[str, float] = {}

@@ -11,7 +11,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -m broker.api --db broker.sqlite3
 ```
 
-The API listens on `127.0.0.1:8000`. Simulated time starts at zero and advances on request. Restart with the same database path to resume the clock, jobs, nodes, and costs. Use `--idle-seconds` or `--start-at` when creating a new database to set its idle threshold or initial simulated second.
+The API listens on `127.0.0.1:8000` by default. Use `--port` to select another port. Simulated time starts at zero and advances on request. Restart with the same database path to resume the clock, jobs, nodes, and costs. Use `--idle-seconds` or `--start-at` when creating a new database to set its idle threshold or initial simulated second.
 
 ```sh
 curl -fsS http://127.0.0.1:8000/jobs \
@@ -33,17 +33,17 @@ The example uses a fresh database. Use the returned job ID when sharing or reusi
 | `POST /jobs/{id}/complete` | Completes a running job with JSON containing optional `outcome` (`succeeded` by default or `failed`). |
 | `GET /queue` | Returns queued jobs in current scheduling order. |
 | `GET /nodes` | Returns all nodes, including previously failed and terminated nodes. |
-| `GET /cost?start=SECONDS&end=SECONDS` | Returns per-team GPU-hours and charge, provider spend and its breakdown, and shared overhead for the requested window. |
+| `GET /cost?start=SECONDS&end=SECONDS` | Returns per-team GPU-hours and charge, provider spend and its breakdown, and shared overhead split by source for the requested window. |
 | `GET /clock` | Returns the current simulated second as `now`. |
 | `POST /clock/advance` | Advances to absolute simulated second `to` from the JSON body and returns the clock. |
-| `POST /retrieve` | Accepts a raw failure log or a question as JSON `query` and optional integer `k` (1–20, default 5). Returns ranked historical failures with `id`, `team`, `log`, `resolution`, and `score`. |
+| `POST /retrieve` | Accepts a raw failure log or a question as JSON `query` and optional integer `k` (1–20, default 5). Returns ranked historical failures with `id`, `team`, `log`, `resolution`, and `score`. When two distinct recorded remedies have comparable direct evidence, it adds one representative for each under `ambiguity.alternatives`. |
 
 Success responses use HTTP 200. Invalid fields return 400, unknown jobs or routes return 404, and an idempotency conflict or invalid job transition returns 409. JSON requests without a length, over 1 MiB, or with another media type return 411, 413, or 415 respectively.
 
 ## Scheduling and persistence
 
 - A job needs its entire GPU allocation on one node. The broker packs ready nodes by tightest fit, accounts for available GPUs on nodes still booting, and launches the smallest suitable node when neither fits. Booting nodes count against the 10-node cap.
-- At each scheduling event, the queue is sorted by priority, least GPUs currently running for the team, shortest estimated duration, then arrival order. The broker can backfill jobs that fit when an earlier job is blocked. Running jobs finish or release capacity on cancellation. The policy favors urgent work and gives less-loaded teams a chance within a priority, but sustained higher-priority or shorter work can increase waits for other jobs.
+- At each scheduling event, the queue is sorted by priority, least GPUs currently running for the team, shortest estimated duration, then arrival order. After a job starts, the broker updates that team's running GPU count and reorders the remaining candidates. The broker can backfill jobs that fit when an earlier job is blocked. Running jobs finish or release capacity on cancellation. The policy favors urgent work and gives less-loaded teams a chance within a priority, but sustained higher-priority or shorter work can increase waits for other jobs.
 - The seeded fake provider models 4–8 minute boot delays, 30-minute capacity-outage blocks, and a 3% probability of accepted launches that report failure after 15 minutes. The broker retries rejected launches after 60 simulated seconds. An idle ready node is released once its idle time exceeds the configured threshold, five minutes by default.
 - SQLite serializes each mutation of the clock and domain state in one transaction. Retaining all finished jobs and nodes makes the billing report reproducible after restart. The single snapshot keeps consistency simple for this trace size; its read and write cost grows with history.
 - Jobs can share a node across teams in this synthetic exercise. The service models placement and cost. Actual execution with team data would need an explicit isolation policy.
@@ -52,7 +52,7 @@ Success responses use HTTP 200. Invalid fields return 400, unknown jobs or route
 
 Windows use half-open intervals `[start, end)` in integer simulated seconds. An open node accrues through the persisted clock. The provider spend comprises boot, active, idle, and minimum charges at 1.00, 4.50, or 8.50 currency units per node-hour for 1, 4, and 8 GPUs respectively. The report treats those units as USD. Accepted failed boots are billable. A capacity rejection provisions no node.
 
-Each team pays the fraction of the hourly rate corresponding to the GPUs its job holds while running. GPU-hours use the requested GPU count multiplied by elapsed hours, including runtime before failure or cancellation. The report places boot, idle, unused GPU capacity, and minimum top-ups in shared overhead so the team and shared charges reconcile with provider spend. The final billable second carries any top-up to the 10-minute minimum once the node closes. Adjacent windows therefore add to the combined window.
+Each team pays the fraction of the hourly rate corresponding to the GPUs its job holds while running. GPU-hours use the requested GPU count multiplied by elapsed hours, including runtime before failure or cancellation. The `shared_overhead_breakdown` field separates boot, empty-node idle, unused GPU slots on active nodes, and the minimum top-up. The combined shared overhead and team charges reconcile with provider spend. The final billable second carries any top-up to the 10-minute minimum once the node closes. Adjacent windows therefore add to the combined window.
 
 ## Trace replay
 
@@ -76,6 +76,8 @@ Waits are seconds from submission to start, including failed and cancelled jobs 
 
 The default 5-minute policy cost **$3,059.77**. The 15-minute policy cost **$3,184.81**, an extra **$125.04 (4.09%)**. Keeping nodes warm reduced the number of terminated nodes from 132 to 108 and improved some waits, especially the NLP p99. Platform and speech p95 waits rose, and vision p95 improved by only 92 seconds. I kept the 5-minute default for this workload because the extra spend bought mixed latency gains. Both replays use seed 0. Capacity outages depend on simulated time, while individual boots depend on launch attempt, so a change in launches can change which jobs encounter a given boot delay.
 
+In the default replay, unused slots on nodes doing work accounted for **$657.49** of shared overhead. Empty-node idle cost **$66.61**. The first amount is sensitive to placement and packing. The second is sensitive to the idle reaper.
+
 ## Failure-log retrieval
 
 ```sh
@@ -92,6 +94,8 @@ The baseline uses word TF-IDF cosine over each log and resolution. The default m
 Longer queries need a shared concept or at least two meaningful shared words. A recognized concept reduces the weight of unrecognized query words. A shared concept scores at least `0.38 + 0.25 × cosine`. The strongest direct score must reach 0.22.
 
 An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. Results must exceed 35% of the strongest direct match. This can surface different error messages with the same recorded fix and can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
+
+The API checks distinct diagnostic signals for ambiguity before any shared-remedy score transfer. Both representatives need a direct score of at least 0.40, and the second must score at least 80% of the first. An exact, substantive log with two recorded remedies supplies equal evidence for both. Each alternative shows a historical log and its remedy. The normal ranked list keeps its original order and requested limit.
 
 The supplied queries were development data with labels read by the evaluator. Each precision denominator stays fixed at `k`, including when fewer results come back. Macro precision averages the 18 answerable queries. The six no-match queries are counted separately.
 

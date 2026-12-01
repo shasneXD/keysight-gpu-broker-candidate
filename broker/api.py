@@ -81,7 +81,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 return {"now": broker.now}
             if url.path == "/retrieve":
                 body = self._read_json(required={"query"}, optional={"k"})
-                return {"results": self.server.failure_index.search(**body)}
+                return self.server.failure_index.retrieve(**body)
 
         parts = url.path.split("/")
         if len(parts) >= 3 and parts[1] == "jobs" and parts[2]:

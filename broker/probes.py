@@ -90,14 +90,48 @@ def evaluate_probes(index: FailureIndex, probes: list[dict]) -> dict:
     }
 
 
+def evaluate_ambiguity(index: FailureIndex, probes: list[dict]) -> dict:
+    counts = {kind: Counter() for kind in GROUP_COUNTS}
+    details = []
+    for probe in probes:
+        response = index.retrieve(probe["query"], k=5)
+        alternatives = response.get("ambiguity", {}).get("alternatives", [])
+        representatives = {hit["id"] for hit in alternatives}
+        groups_hit = sum(bool(representatives.intersection(group)) for group in probe["cause_groups"])
+        score = counts[probe["kind"]]
+        score["queries"] += 1
+        if alternatives:
+            score["flagged"] += 1
+            if probe["kind"] == "ambiguous":
+                score[("neither_group", "one_group", "both_groups")[groups_hit]] += 1
+        details.append({
+            "qid": probe["qid"],
+            "kind": probe["kind"],
+            "evidence": probe.get("evidence"),
+            "alternative_ids": sorted(representatives),
+            "cause_groups_hit": groups_hit,
+        })
+    summaries = {
+        kind: {"queries": tally["queries"], "flagged": tally["flagged"]}
+        for kind, tally in counts.items()
+    }
+    for outcome in ("both_groups", "one_group", "neither_group"):
+        summaries["ambiguous"][outcome] = counts["ambiguous"][outcome]
+    return {**summaries, "cases": details}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, default=DATA_DIRECTORY / "01b_failure_logs.jsonl")
     parser.add_argument("--probes", type=Path, default=DATA_DIRECTORY / "final_retrieval_probes.jsonl")
+    parser.add_argument("--check-ambiguity", action="store_true", help="Score API ambiguity alternatives")
     arguments = parser.parse_args()
     try:
         index = FailureIndex.from_jsonl(arguments.corpus, mode="normalized")
-        report = evaluate_probes(index, read_probes(arguments.probes))
+        probes = read_probes(arguments.probes)
+        report = evaluate_probes(index, probes)
+        if arguments.check_ambiguity:
+            report["ambiguity_responses"] = evaluate_ambiguity(index, probes)
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     print(json.dumps(report, indent=2, allow_nan=False))

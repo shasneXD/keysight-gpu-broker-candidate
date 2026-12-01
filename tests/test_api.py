@@ -35,6 +35,18 @@ class BrokerHTTPTests(unittest.TestCase):
                 "resolution": "Raise the media request quota.",
             },
             {"id": "unknown", "team": "vision", "log": self.unknown_log, "resolution": ""},
+            {
+                "id": "image",
+                "team": "vision",
+                "log": "Image pull access denied while fetching a private registry image.",
+                "resolution": "Refresh the image registry credentials.",
+            },
+            {
+                "id": "dataset",
+                "team": "nlp",
+                "log": "FileNotFoundError: no such file or directory opening a training dataset.",
+                "resolution": "Check the dataset mount and path.",
+            },
         ]
         corpus.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         server = BrokerHTTPServer(("127.0.0.1", 0), broker, FailureIndex.from_jsonl(corpus))
@@ -84,6 +96,8 @@ class BrokerHTTPTests(unittest.TestCase):
         self.assertAlmostEqual(cost["provider_cost"], 0.75)
         self.assertAlmostEqual(cost["teams"]["vision"]["gpu_hours"], 2 * 60 / 3600)
         self.assertAlmostEqual(cost["teams"]["vision"]["cost"], 0.0375)
+        self.assertAlmostEqual(cost["shared_overhead_breakdown"]["idle"], 0.00125)
+        self.assertAlmostEqual(cost["shared_overhead_breakdown"]["unused_active_capacity"], 0.0375)
 
     def test_cancel_complete_and_errors(self):
         template = {"team": "nlp", "gpus": 1, "estimated_seconds": 100, "client_key": "cancel"}
@@ -126,6 +140,18 @@ class BrokerHTTPTests(unittest.TestCase):
             (200, {"results": []}),
         )
         self.assertEqual(self.request("POST", "/retrieve", {"query": "rate limiter", "k": True})[0], 400)
+
+    def test_retrieve_includes_two_representatives_for_ambiguous_evidence(self):
+        status, payload = self.request("POST", "/retrieve", {
+            "query": "Image pull access denied or FileNotFoundError opening a training dataset.",
+            "k": 1,
+        })
+
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["results"]), 1)
+        alternatives = payload["ambiguity"]["alternatives"]
+        self.assertEqual({hit["id"] for hit in alternatives}, {"image", "dataset"})
+        self.assertTrue(all(hit["resolution"] for hit in alternatives))
 
 
 if __name__ == "__main__":

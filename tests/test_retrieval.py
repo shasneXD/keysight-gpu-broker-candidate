@@ -158,6 +158,65 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual([hit["id"] for hit in index.search("queue", k=1)], ["a"])
         self.assertEqual([hit["id"] for hit in index.search("queue")], ["a", "z"])
 
+    def test_retrieve_reports_separate_explicit_and_inferred_alternatives(self):
+        index = self.index(
+            ("memory", "CUDA ran out of memory.", "Reduce batch size."),
+            ("memory-sibling", "OOM in attention layer.", "Reduce batch size."),
+            ("disk", "Scratch disk full.", "Free temporary space."),
+        )
+        query = "Could be CUDA OOM, or the staging area is filling up before the save."
+        response = index.retrieve(query, k=1)
+        self.assertEqual(response["results"], index.search(query, k=1))
+        self.assertEqual(set(response), {"results", "ambiguity"})
+        alternatives = response["ambiguity"]["alternatives"]
+        self.assertEqual({hit["id"] for hit in alternatives}, {"memory", "disk"})
+        self.assertEqual(
+            {hit["resolution"] for hit in alternatives},
+            {"Reduce batch size.", "Free temporary space."},
+        )
+        for hit in alternatives:
+            self.assertEqual(set(hit), {"id", "team", "log", "resolution", "score"})
+
+    def test_retrieve_leaves_narrow_and_unrelated_responses_unchanged(self):
+        index = self.index(
+            ("memory", "CUDA ran out of memory.", "Reduce batch size."),
+            ("disk", "Scratch disk full.", "Free temporary space."),
+            ("null", "Data rows have unequal dimensions.", None),
+        )
+        for query in (
+            "CUDA out of memory",
+            "not OOM; the scratch disk is full",
+            "Data rows have unequal dimensions",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(index.retrieve(query), {"results": index.search(query)})
+        self.assertEqual(index.retrieve("What are the cafeteria hours?"), {"results": []})
+        unknown, = index.retrieve("Data rows have unequal dimensions")["results"]
+        self.assertIsNone(unknown["resolution"])
+
+    def test_retrieve_surfaces_distinct_remedies_for_an_identical_raw_log(self):
+        raw = "Connection stalled while waiting for response."
+        index = self.index(
+            ("z", raw, "Restart the upstream service."),
+            ("b", raw, "Reset the local client."),
+            ("a", raw, " restart the upstream service. "),
+            ("missing", raw, ""),
+        )
+        response = index.retrieve(raw, k=1)
+        self.assertEqual(response["results"], index.search(raw, k=1))
+        self.assertEqual(
+            [hit["id"] for hit in response["ambiguity"]["alternatives"]],
+            ["a", "b"],
+        )
+        self.assertEqual(index.retrieve("response"), {"results": index.search("response")})
+
+    def test_retrieve_preserves_baseline_and_rejects_generic_ambiguity(self):
+        duplicates = (("a", "Error", "First."), ("b", "Error", "Second."))
+        index = self.index(*duplicates)
+        self.assertEqual(index.retrieve("Error"), {"results": []})
+        baseline = self.index(*duplicates, mode="baseline")
+        self.assertEqual(baseline.retrieve("Error"), {"results": baseline.search("Error")})
+
     def test_invalid_input(self):
         index = self.index(("a", "A sensor disconnected.", ""))
         for limit in (0, 21, 1.5, True):
