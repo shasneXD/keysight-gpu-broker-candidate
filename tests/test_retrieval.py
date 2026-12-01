@@ -83,10 +83,45 @@ class RetrievalTests(unittest.TestCase):
                 hits = index.search(query, k=1)
                 self.assertEqual([hit["id"] for hit in hits], [expected_id])
 
+    def test_indirect_descriptions_use_multiple_diagnostic_cues(self):
+        index = self.index(
+            ("memory", "OutOfMemoryError creating the compressed cache.", "Reduce the batch."),
+            ("input", "PermissionError opening a parquet shard.", "Check the dataset mount."),
+            ("arithmetic", "NaN in a parameter update.", "Monitor the learning rate."),
+            ("sync", "NCCL collective timeout.", "Inspect the interconnect."),
+            ("disk", "Scratch disk full.", "Clean temporary artifacts."),
+            ("image", "Image pull unauthorized.", "Renew the registry credentials."),
+            ("library", "Undefined symbol in libcudnn.", "Use a supported toolkit."),
+        )
+        cases = {
+            "memory": "Tiny slices do work but midway through recording a fresh result "
+                      "we have used up the few gigabytes the accelerator had free.",
+            "input": "The data partition appeared on the coordinator earlier this morning. "
+                     "From the execution environment it has apparently vanished altogether.",
+            "arithmetic": "The score we are trying to minimize keeps climbing each round "
+                          "even after we back off the adjustment we make each iteration.",
+            "sync": "Half the replicas are waiting for a reply from the others, and "
+                    "since this happened the whole experiment has been frozen.",
+            "disk": "The checkpoint restart is fine at first. Later the export reports "
+                    "there is nowhere at all to write the backup, even after another attempt.",
+            "image": "The container setup will not reach the application entry point. "
+                     "The request gets refused before its download can even begin.",
+            "library": "After one package update, a native extension is asking for a "
+                       "different release than the runtime currently provides.",
+        }
+        for expected_id, query in cases.items():
+            with self.subTest(expected_id=expected_id):
+                hits = index.search(query, k=1)
+                self.assertEqual([hit["id"] for hit in hits], [expected_id])
+
     def test_longer_question_needs_more_than_one_ordinary_word(self):
         index = self.index(("a", "Quota warning on import.", "Adjust the integration."))
         self.assertEqual(index.search("quota tuition"), [])
         self.assertEqual([hit["id"] for hit in index.search("quota")], ["a"])
+
+    def test_normal_inventory_question_is_not_diagnostic_evidence(self):
+        index = self.index(("disk", "Scratch disk full.", "Clean temporary artifacts."))
+        self.assertEqual(index.search("How much space is available on each disk?"), [])
 
     def test_quoted_routine_line_is_removed_without_hiding_real_failure(self):
         index = self.index(

@@ -87,7 +87,9 @@ python3 -B -m broker.evaluate --mode both
 
 The API builds a local index from the supplied 59-log corpus. It returns the recorded resolution verbatim when present, JSON `null` when the record has no resolution, and an empty list when a query has too little direct evidence. Scores order results and should be read as similarities.
 
-The baseline uses word TF-IDF cosine over each log and resolution. The default mode filters repetitive diagnostic boilerplate, including quoted routine log lines, and doubles the weight of concept tags generated from technical synonyms or paired context and symptom terms. Longer queries need a shared concept or at least two meaningful shared words. A recognized diagnostic concept reduces the weight of unrecognized query words. The strongest direct cosine must reach 0.22.
+The baseline uses word TF-IDF cosine over each log and resolution. The default mode filters repetitive diagnostic boilerplate, including quoted routine log lines, and doubles the weight of matched diagnostic concepts. It recognizes explicit technical aliases and can infer a concept when all of its cue groups occur within the same 32-token window. For example, a component and a symptom can jointly identify a cause when the user describes the behavior in everyday terms.
+
+Longer queries need a shared concept or at least two meaningful shared words. A recognized concept reduces the weight of unrecognized query words. A shared concept scores at least `0.38 + 0.25 × cosine`. The strongest direct score must reach 0.22.
 
 An exact shared recorded remedy can contribute 85% of its strongest direct match to sibling records. Results must exceed 35% of the strongest direct match. This can surface different error messages with the same recorded fix and can also overgroup unrelated failures that share a remedy. Unknown fixes receive no group score.
 
@@ -96,7 +98,7 @@ The supplied queries were development data with labels read by the evaluator. Ea
 | Configuration | Macro precision@3 | Macro precision@5 | Correctly empty |
 |---|---:|---:|---:|
 | Word TF-IDF baseline | 0.8148 | 0.7889 | 2 / 6 |
-| Normalized lexical index | 1.0000 | 0.9778 | 6 / 6 |
+| Normalized lexical index | 1.0000 | 1.0000 | 6 / 6 |
 
 ### First independent probe run
 
@@ -120,7 +122,7 @@ The long paraphrases exposed a vocabulary gap, and the routine-line question exp
 python3 -B -m broker.probes --probes data/revised_retrieval_probes.jsonl
 ```
 
-The revised configuration was frozen at `c46eda5` before a different agent authored this set from the corpus. The second freeze maintained the same scores on the supplied set.
+The revised configuration was frozen at `c46eda5` before a different agent authored this set from the corpus. The second freeze maintained the same scores on the supplied set as the first. Run the command above from commit `d7caf0d` to reproduce the second experiment.
 
 | Probe kind | Observed result for the second freeze |
 |---|---|

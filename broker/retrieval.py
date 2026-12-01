@@ -108,54 +108,129 @@ _ALIASES = tuple(
     )
 )
 
-# Two cues must occur in the same sentence or log line. A component name
-# alone does not indicate that it caused the failure.
-_CUE_PAIRS = tuple(
-    (term, re.compile(context), re.compile(symptom))
-    for term, context, symptom in (
+# A cue group lists interchangeable words or short phrases. Every group in
+# one rule must be represented within the same token window. The rules map
+# wording to concepts and never name a result, team, or fixture.
+_CUE_RULES = tuple(
+    (concept, tuple(frozenset(group.split("|")) for group in groups))
+    for concept, *groups in (
         (
             "memory_limit",
-            r"\b(?:accelerators?|cuda|device memory|gpus?|graphics cards?|video memory|vram)\b",
-            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
-            r"(?:allocate|reserve|fit|hold)|(?:too big|too large) to fit|"
-            r"(?:no|not enough|too little|needs? more) (?:free |remaining )?"
-            r"(?:room|memory|capacity|bytes)|(?:allocat\w*|reserv\w*)\b.{0,24}"
-            r"\b(?:fail\w*|reject\w*|denied))\b",
+            "memory|vram|ram|framebuffer|gigabytes|memory budget|memory footprint",
+            "ran short|ran low|used up|filled up|depleted|exhausted|insufficient|"
+            "couldn't fit|can't hold|not enough|need more|needs more|allocation failed|"
+            "no remaining room|hit the limit|capped|would not fit|too big|too large",
+        ),
+        (
+            "memory_limit",
+            "accelerator|accelerators|cuda|gpu|gpus|graphics card|graphics cards",
+            "allocate|allocating|allocation|reserve|fit|hold|room|capacity|tensor|tensors",
+            "can't|cannot|couldn't|could not|unable|failed|rejected|denied|"
+            "too big|too large|no room|not enough|too little|needs more|no remaining room",
         ),
         (
             "dataset_access",
-            r"\b(?:data sets?|datasets?|data partitions?|parquet|shards?|training data|"
-            r"input (?:files?|data|folders?|director(?:y|ies))|"
-            r"(?:mounted|shared) (?:input |data )?(?:files?|folders?|director(?:y|ies)|volumes?))\b",
-            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
-            r"(?:access|find|load|locate|open|reach|read|see)|missing|inaccessible|"
-            r"unreadable|permission denied|access (?:denied|refused))\b",
+            "dataset|datasets|data set|training data|data partition|parquet|shard|shards|"
+            "input file|input files|input folder|input directory|shared folder|mounted input",
+            "missing|absent|vanished|inaccessible|unreadable|denied|refused|not found|"
+            "no access|no permission|does not exist|doesn't exist|not available|"
+            "can't|cannot|couldn't|unable to|failed to",
+        ),
+        (
+            "dataset_access",
+            "file|files|folder|directory|mount|volume|share|path",
+            "read|reading|open|opening|locate|find|see|access|load",
+            "missing|absent|unreadable|inaccessible|denied|refused|"
+            "can't|cannot|couldn't|could not|unable to|no such",
         ),
         (
             "nonfinite",
-            r"\b(?:loss(?:es)?|objectives?|gradients?|cost function|optimization metric)\b",
-            r"\b(?:blew up|blow\w* up|shot up|unbounded|skyrocket\w*|spik\w*|"
-            r"without (?:bound|limit)|out of control|off the scale|"
-            r"(?:jumps?|jumped) (?:sharply|orders? of magnitude))\b",
+            "loss|losses|objective|objectives|gradient|gradients|cost function|"
+            "optimization metric|derivative|derivatives|optimizer",
+            "blew up|blows up|shot up|shoots up|unbounded|skyrocketed|skyrocketing|"
+            "spiked|spiking|surged|ballooned|spiraled|spiralling|spiraling|exploded|"
+            "diverged|without bound|without limit|out of control|off the scale|"
+            "off the chart|through the roof|keeps climbing|keeps increasing|"
+            "never settles|absurd values|huge numbers|orders of magnitude",
+        ),
+        (
+            "nonfinite",
+            "measure|measurement|score|value|values|number|numbers|error",
+            "minimise|minimize|optimise|optimize|fitting|learning|training",
+            "shoots up|shot up|surged|soared|spiking|skyrocketing|"
+            "without bound|keeps climbing|keeps increasing|never settles|through the roof",
+        ),
+        (
+            "gpu_collective",
+            "worker|workers|rank|ranks|peer|peers|replica|replicas|machines|"
+            "gpus|devices|distributed|parallel|participants|processes",
+            "collective|barrier|reduce|sync|synchronize|synchronise|communicate|"
+            "talking|exchange|exchange results|rendezvous|same step|waiting for|"
+            "wait for|reply|respond|reach|gather|everyone",
+            "timeout|timed out|hang|hangs|hung|stuck|stalled|stalling|forever|"
+            "indefinitely|blocked|abort|aborted|can't|cannot|never|"
+            "no response|lost connection|dropped|frozen|stopped",
         ),
         (
             "full_disk",
-            r"\b(?:disks?|scratch|storage|staging (?:area|disk|drive|volume)|"
-            r"temp(?:orary)? (?:space|storage|drive|disk|volume|folder))\b",
-            r"\b(?:fill\w* up|filled to capacity|ran out of (?:space|room)|no (?:space|room) left|"
-            r"capacity exhausted|(?:out|short) of (?:space|room|bytes))\b",
+            "disk|disks|drive|drives|volume|storage|scratch|staging|filesystem|"
+            "cache|temp folder|temporary folder|output directory",
+            "fills up|filled up|filling up|filled to capacity|packed|ran out|"
+            "no space|no room|not enough space|not enough room|no free blocks|"
+            "short of space|out of space|space ran out|room ran out|"
+            "capacity exhausted|storage exhausted",
+        ),
+        (
+            "full_disk",
+            "checkpoint|checkpoints|archive|artifacts|output|logs",
+            "write|writing|save|saving|export|copy|serialize|record",
+            "no space|no room|nowhere|not enough space|not enough room|out of space|"
+            "no free blocks|not a byte left|won't fit",
+        ),
+        (
+            "image_fetch",
+            "registry|container|containers|docker|image tag|image layers|artifact repository",
+            "pull|fetch|download|retrieve|acquire|get image|bring down|login|authenticate|"
+            "credentials|permission|access|401|403",
+            "denied|refused|forbidden|unauthorized|expired|rejected|"
+            "can't|cannot|couldn't|unable|failed|not permitted",
         ),
         (
             "gpu_library_compatibility",
-            r"\b(?:cuda|cudnn|cublas|torch|nvidia|gpus?|shared librar\w*|"
-            r"(?:dynamic|runtime) linker)\b",
-            r"\b(?:(?:cannot|can't|couldn't|could not|unable to|failed to) "
-            r"(?:load|import|resolve|link|open)|(?:missing|unresolved|incompatible) "
-            r"(?:symbols?|librar\w*|modules?|dependenc\w*))\b",
+            "cuda|cudnn|cublas|torch|nvidia|runtime|toolkit|driver|"
+            "linker|framework|shared library|shared libraries|native extension",
+            "incompatible|incompatibility|mismatch|different release|doesn't match|"
+            "does not match|not supported|unsupported|outdated|too old|"
+            "wrong version|needs newer|requires newer|missing symbol|unresolved symbol|"
+            "can't load|cannot load|can't import|cannot import|fails to load",
+        ),
+        (
+            "gpu_library_compatibility",
+            "runtime|linker|framework|driver|library|libraries|plugin|"
+            "extension|dependency|dependencies|binary|module",
+            "load|import|resolve|link|symbol|init|initialize|initialise|dependency",
+            "missing|unresolved|incompatible|rejected|can't|cannot|couldn't|"
+            "could not|failed|unable|won't|not found",
+        ),
+        (
+            "preemption",
+            "spot|interruptible|discounted|spare capacity|borrowed|cheaper",
+            "node|machine|instance|worker|compute|capacity",
+            "withdrawn|taken|reclaimed|recycled|evicted|lost|terminated|revoked|"
+            "disappeared|shut down|pulled back|received notice",
+        ),
+        (
+            "expired_token",
+            "token|jwt|bearer|credential|credentials|authorization header|session key",
+            "expired|expiration|expiry|timed out|past its lifetime|"
+            "no longer valid|needs renewing|needs renewal|been invalidated",
         ),
     )
 )
-_CLAUSE_BOUNDARY = re.compile(r"[\n!?;]+|(?<=[a-z])\.\s+")
+_CUE_WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
+_CUE_WINDOW = 32
+_CUE_STEP = 16
+_CUE_PHRASE_SIZE = 4
 _CONTEXT_WORDS = frozenset("api data gpu model node system training worker".split())
 
 # Cosine values are similarities, not probabilities. Require direct evidence
@@ -166,6 +241,10 @@ _RELATED_RESOLUTION_WEIGHT = 0.85
 _CONCEPT_PREFIX = "concept:"
 # A diagnostic phrase is stronger evidence than a single incidental token.
 _CONCEPT_WEIGHT = 2.0
+_CONCEPT_FLOOR = 0.38
+_CONCEPT_SCORE_WEIGHT = 0.25
+_DIAGNOSTIC_CONCEPTS = frozenset(concept for concept, _ in _CUE_RULES)
+_HIGH_CONFIDENCE_TAGS = frozenset(_CONCEPT_PREFIX + concept for concept in _DIAGNOSTIC_CONCEPTS)
 
 
 @dataclass(frozen=True)
@@ -207,6 +286,24 @@ def _read_failures(path: str | Path) -> list[_Failure]:
     return failures
 
 
+def _cue_concepts(text: str) -> set[str]:
+    words = _CUE_WORD.findall(text)
+    concepts = set()
+    for start in range(0, len(words), _CUE_STEP):
+        window = words[start:start + _CUE_WINDOW]
+        vocabulary = set(window)
+        vocabulary.update(
+            " ".join(window[index:index + size])
+            for size in range(2, _CUE_PHRASE_SIZE + 1)
+            for index in range(len(window) - size + 1)
+        )
+        concepts.update(
+            concept for concept, groups in _CUE_RULES
+            if all(vocabulary.intersection(group) for group in groups)
+        )
+    return concepts
+
+
 def _tokens(text: str, *, normalized: bool) -> Counter:
     text = text.casefold()
     if not normalized:
@@ -219,11 +316,10 @@ def _tokens(text: str, *, normalized: bool) -> Counter:
     text = _SCHEDULER_PLACEMENT.sub(" ", text)
     words = Counter(word for word in _WORD.findall(text) if word not in _GENERIC_WORDS)
     concepts = {term for term, pattern in _ALIASES if pattern.search(text)}
-    clauses = _CLAUSE_BOUNDARY.split(text)
-    concepts.update(
-        term for term, context, symptom in _CUE_PAIRS
-        if any(context.search(clause) and symptom.search(clause) for clause in clauses)
-    )
+    # Direct diagnostic language takes precedence over incidental terms in the
+    # surrounding context. Try composed cues when there is no direct diagnosis.
+    if concepts.isdisjoint(_DIAGNOSTIC_CONCEPTS):
+        concepts.update(_cue_concepts(text))
     words.update(_CONCEPT_PREFIX + term for term in sorted(concepts))
     return words
 
@@ -242,14 +338,16 @@ def _vector(counts: Counter, idf: dict[str, float], *, unknown_idf: float) -> di
     return {term: weight / norm for term, weight in weights.items()}
 
 
-def _has_direct_evidence(query_terms: set[str], document: dict[str, float]) -> bool:
-    shared = query_terms.intersection(document)
+def _evidence_score(terms: set[str], document: dict[str, float], cosine: float) -> float:
+    shared = terms.intersection(document)
+    if shared.intersection(_HIGH_CONFIDENCE_TAGS):
+        return max(cosine, _CONCEPT_FLOOR + _CONCEPT_SCORE_WEIGHT * cosine)
     if any(term.startswith(_CONCEPT_PREFIX) for term in shared):
-        return True
+        return cosine
     meaningful = {term for term in shared - _CONTEXT_WORDS if not term.isdecimal()}
     # Keep deliberate one-word keyword lookups, and reject one accidental
     # overlap in a longer question.
-    return len(meaningful) >= min(2, len(query_terms))
+    return cosine if len(meaningful) >= min(2, len(terms)) else 0.0
 
 
 class FailureIndex:
@@ -310,7 +408,7 @@ class FailureIndex:
         minimum = 0.0
         if self._normalized:
             scores = [
-                score if _has_direct_evidence(query_terms, vector) else 0.0
+                _evidence_score(query_terms, vector, score)
                 for score, vector in zip(scores, self._vectors)
             ]
             best = max(scores, default=0.0)
